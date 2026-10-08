@@ -40,7 +40,7 @@ log(`config dir:  ${configDir}`)
 if (!dryRun) {
   rmSync(targetDir, { recursive: true, force: true })
   mkdirSync(targetDir, { recursive: true })
-  for (const entry of ["src", "package.json", "tsconfig.json", "README.md", "LICENSE"]) {
+  for (const entry of ["src", "package.json", "tsconfig.json", "README.md"]) {
     const from = join(packageRoot, entry)
     if (!existsSync(from)) continue
     cpSync(from, join(targetDir, entry), { recursive: true })

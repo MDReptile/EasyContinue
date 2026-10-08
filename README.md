@@ -226,7 +226,3 @@ it is — change `message` to something distinctive like `"keep going"`.
 
 **Two plugins are fighting.** If you installed with `--keep-legacy`, both auto-continue plugins
 are active. Re-run `npm run install:local` without the flag to remove the old one.
-
-## License
-
-[MIT](LICENSE)
