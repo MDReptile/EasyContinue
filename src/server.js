@@ -1,0 +1,242 @@
+/**
+ * EasyContinue - server entrypoint.
+ *
+ * Watches `session.idle` and injects a continuation message so long multi-step tasks keep
+ * moving without the user having to type "continue" over and over.
+ *
+ * Exported as `default { id, server }` because opencode resolves a plugin package's
+ * `exports["./server"]` entrypoint for the server runtime (see packages/opencode/src/plugin/shared.ts).
+ */
+import {
+  PLUGIN_ID,
+  effectiveCooldown,
+  evaluateContinue,
+  isIdleStatus,
+  loadConfig,
+  unwrap,
+} from "./shared.js"
+
+const id = PLUGIN_ID
+
+/** Forget per-session bookkeeping after this much inactivity. */
+const STALE_MS = 60 * 60 * 1000
+
+export const server = async (ctx) => {
+  const directory = ctx.directory
+  /** @type {Map<string, {lastInjectedAt: number, lastConsecutive: number, lastAssistantMessageID: string|undefined, inFlight: boolean, timer: any, touchedAt: number}>} */
+  const states = new Map()
+
+  async function writeLog(level, message, extra) {
+    try {
+      await ctx.client?.app?.log?.({ body: { service: id, level, message, extra } })
+    } catch {
+      // Logging must never break the plugin.
+    }
+  }
+
+  function stateFor(sessionID) {
+    let state = states.get(sessionID)
+    if (!state) {
+      state = {
+        lastInjectedAt: 0,
+        lastConsecutive: 0,
+        lastAssistantMessageID: undefined,
+        inFlight: false,
+        timer: undefined,
+        touchedAt: Date.now(),
+      }
+      states.set(sessionID, state)
+    }
+    return state
+  }
+
+  function clearTimer(state) {
+    if (state?.timer) {
+      clearTimeout(state.timer)
+      state.timer = undefined
+    }
+  }
+
+  function dropSession(sessionID) {
+    const state = states.get(sessionID)
+    if (!state) return
+    clearTimer(state)
+    states.delete(sessionID)
+  }
+
+  function sweep() {
+    const now = Date.now()
+    for (const [sessionID, state] of states) {
+      if (now - state.touchedAt < STALE_MS) continue
+      dropSession(sessionID)
+    }
+  }
+
+  async function fetchMessages(sessionID) {
+    try {
+      const data = unwrap(
+        await ctx.client.session.messages({ path: { id: sessionID }, query: { directory } }),
+      )
+      return Array.isArray(data) ? data : []
+    } catch {
+      return null
+    }
+  }
+
+  async function isSubagent(sessionID) {
+    try {
+      const info = unwrap(await ctx.client.session.get({ path: { id: sessionID }, query: { directory } }))
+      return Boolean(info?.parentID)
+    } catch {
+      return false
+    }
+  }
+
+  /** Fail closed: if the status cannot be read we must not risk a double injection. */
+  async function sessionIsIdle(sessionID) {
+    try {
+      const map = unwrap(await ctx.client.session.status({ query: { directory } }))
+      return isIdleStatus(map ?? {}, sessionID)
+    } catch {
+      return false
+    }
+  }
+
+  async function sendContinuation(sessionID, config, decision) {
+    const payload = {
+      path: { id: sessionID },
+      body: {
+        ...(decision.agent ? { agent: decision.agent } : {}),
+        ...(decision.model ? { model: decision.model } : {}),
+        parts: [{ type: "text", text: config.message }],
+      },
+      query: { directory },
+    }
+
+    if (typeof ctx.client.session.promptAsync === "function") {
+      await ctx.client.session.promptAsync(payload)
+      return
+    }
+    await ctx.client.session.prompt(payload)
+  }
+
+  /** Re-reads the config, re-checks every guard, then injects once. */
+  async function inject(sessionID, trigger) {
+    const state = stateFor(sessionID)
+    if (state.inFlight) return false
+
+    const { config } = loadConfig(directory)
+    if (!config.enabled) return false
+
+    if (config.skip_subagents && (await isSubagent(sessionID))) {
+      if (config.log) await writeLog("debug", "skipped: subagent session", { sessionID, trigger })
+      return false
+    }
+
+    const messages = await fetchMessages(sessionID)
+    if (!messages) return false
+
+    const decision = evaluateContinue(messages, config, {
+      lastAssistantMessageID: state.lastAssistantMessageID,
+    })
+    if (!decision.ok) {
+      if (config.log && decision.reason === "max-consecutive") {
+        await writeLog("info", `stopped after ${decision.consecutive} consecutive continuations`, {
+          sessionID,
+        })
+      }
+      return false
+    }
+
+    // The cooldown may have deferred us; the session could be busy again by now.
+    if (!(await sessionIsIdle(sessionID))) return false
+
+    state.inFlight = true
+    try {
+      await sendContinuation(sessionID, config, decision)
+      state.lastAssistantMessageID = decision.messageID
+      state.lastInjectedAt = Date.now()
+      state.lastConsecutive = decision.consecutive + 1
+      state.touchedAt = Date.now()
+
+      if (config.log) {
+        await writeLog("info", `auto-continue #${decision.consecutive + 1} (${trigger})`, {
+          sessionID,
+          agent: decision.agent,
+          model: decision.model,
+        })
+      }
+      return true
+    } catch (error) {
+      if (config.log) {
+        await writeLog("error", "failed to inject continuation", { sessionID, error: String(error) })
+      }
+      return false
+    } finally {
+      state.inFlight = false
+    }
+  }
+
+  async function handleIdle(sessionID) {
+    const state = stateFor(sessionID)
+    state.touchedAt = Date.now()
+    clearTimer(state)
+
+    const { config } = loadConfig(directory)
+    if (!config.enabled) return
+
+    // Backoff is based on how many continuations the previous burst already used.
+    const cooldown = effectiveCooldown(config, state.lastConsecutive)
+    const elapsed = Date.now() - state.lastInjectedAt
+    if (state.lastInjectedAt && elapsed < cooldown) {
+      state.timer = setTimeout(() => {
+        state.timer = undefined
+        inject(sessionID, "cooldown-elapsed").catch(() => {})
+      }, cooldown - elapsed)
+      return
+    }
+
+    await inject(sessionID, "idle")
+  }
+
+  async function onEvent({ event }) {
+    if (!event || typeof event !== "object") return
+
+    if (event.type === "session.deleted") {
+      const sessionID = event.properties?.info?.id
+      if (typeof sessionID === "string") dropSession(sessionID)
+      return
+    }
+
+    if (event.type === "session.error") {
+      const sessionID = event.properties?.sessionID
+      if (typeof sessionID === "string") clearTimer(stateFor(sessionID))
+      return
+    }
+
+    if (event.type !== "session.idle") return
+
+    const sessionID = event.properties?.sessionID
+    if (typeof sessionID !== "string" || !sessionID) return
+
+    sweep()
+    try {
+      await handleIdle(sessionID)
+    } catch {
+      // An event handler must never throw back into opencode.
+    }
+  }
+
+  // One line at startup so an install can be verified from the opencode log.
+  await writeLog("info", `server ready (enabled=${loadConfig(directory).config.enabled})`)
+
+  return {
+    event: onEvent,
+    async dispose() {
+      for (const state of states.values()) clearTimer(state)
+      states.clear()
+    },
+  }
+}
+
+export default { id, server }

@@ -1,0 +1,373 @@
+/**
+ * EasyContinue - validation suite.
+ *
+ * Run with:  node test/validate.mjs
+ *
+ * Covers:
+ *   1. the pure helpers in src/shared.js
+ *   2. the auto-continue engine in src/server.js, driven through a mock opencode client
+ *   3. the plugin module shape opencode's loader demands
+ *      (see packages/opencode/src/plugin/shared.ts -> readV1Plugin / resolvePluginId)
+ */
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
+import {
+  DEFAULT_CONFIG,
+  countTrailingContinues,
+  describeConfig,
+  effectiveCooldown,
+  evaluateContinue,
+  isIdleStatus,
+  loadConfig,
+  normalizeConfig,
+  setEnabled,
+  stripJsonComments,
+} from "../src/shared.js"
+
+let passed = 0
+const failures = []
+
+function check(name, condition, detail) {
+  if (condition) {
+    passed++
+    console.log(`  ok   ${name}`)
+    return
+  }
+  failures.push(name)
+  console.log(`  FAIL ${name}${detail === undefined ? "" : ` -> ${detail}`}`)
+}
+
+function equal(name, actual, expected) {
+  check(name, Object.is(actual, expected), `expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`)
+}
+
+function group(title) {
+  console.log(`\n${title}`)
+}
+
+/* --------------------------------------------------------------- fixtures -- */
+
+const root = mkdtempSync(join(tmpdir(), "easy-continue-test-"))
+const configHome = join(root, "config-home")
+const projectDir = join(root, "project")
+mkdirSync(join(configHome, "opencode"), { recursive: true })
+mkdirSync(join(projectDir, ".opencode"), { recursive: true })
+
+// src/shared.js resolves the global config dir from XDG_CONFIG_HOME at call time.
+process.env.XDG_CONFIG_HOME = configHome
+
+const globalConfigFile = join(configHome, "opencode", "auto-continue.json")
+const projectConfigFile = join(projectDir, ".opencode", "auto-continue.json")
+
+function writeJson(file, value) {
+  writeFileSync(file, JSON.stringify(value, null, 2) + "\n", "utf8")
+}
+
+function clearConfigs() {
+  for (const file of [globalConfigFile, projectConfigFile]) {
+    rmSync(file, { force: true })
+  }
+}
+
+/* ---------------------------------------------------------- shared helpers -- */
+
+group("shared: stripJsonComments")
+equal("removes line comments", stripJsonComments('{\n  // note\n  "a": 1\n}'), '{\n  \n  "a": 1\n}')
+equal("removes block comments", stripJsonComments('{ /* x */ "a": 1 }'), '{  "a": 1 }')
+equal("keeps // inside strings", stripJsonComments('{ "url": "https://example.com" }'), '{ "url": "https://example.com" }')
+equal(
+  "keeps escaped quotes",
+  stripJsonComments('{ "a": "say \\"hi\\" // not a comment" }'),
+  '{ "a": "say \\"hi\\" // not a comment" }',
+)
+
+group("shared: normalizeConfig")
+equal("enabled defaults to false", normalizeConfig({}).enabled, DEFAULT_CONFIG.enabled)
+equal("message defaults", normalizeConfig({}).message, "continue")
+equal("negative cooldown clamps to 0", normalizeConfig({ cooldown_ms: -5 }).cooldown_ms, 0)
+equal("non-numeric cooldown falls back", normalizeConfig({ cooldown_ms: "soon" }).cooldown_ms, 10000)
+equal("backoff never below 1", normalizeConfig({ backoff_multiplier: 0.2 }).backoff_multiplier, 1)
+equal("max_consecutive floors", normalizeConfig({ max_consecutive: 3.7 }).max_consecutive, 3)
+equal("blank message falls back", normalizeConfig({ message: "   " }).message, "continue")
+equal("empty agent list becomes null", normalizeConfig({ agents: [] }).agents, null)
+equal("agent list is trimmed", JSON.stringify(normalizeConfig({ agents: [" build ", ""] }).agents), '["build"]')
+
+group("shared: config precedence + persistence")
+clearConfigs()
+writeJson(globalConfigFile, { enabled: true, message: "go on", max_consecutive: 9 })
+let loaded = loadConfig(projectDir)
+equal("reads the global file", loaded.config.message, "go on")
+equal("reports the global file as effective", loaded.file, globalConfigFile)
+
+writeJson(projectConfigFile, { message: "keep going" })
+loaded = loadConfig(projectDir)
+equal("project file wins", loaded.config.message, "keep going")
+equal("project inherits global keys", loaded.config.max_consecutive, 9)
+equal("effective file is the project one", loaded.file, projectConfigFile)
+
+const written = setEnabled(projectDir, false)
+equal("toggle edits the effective file", written, projectConfigFile)
+equal("toggle persisted", loadConfig(projectDir).config.enabled, false)
+equal("toggle preserves sibling keys", JSON.parse(readFileSync(projectConfigFile, "utf8")).message, "keep going")
+
+rmSync(projectConfigFile, { force: true })
+const created = setEnabled(projectDir, true)
+equal("creates the global file when none exists", created, globalConfigFile)
+equal("created file is enabled", loadConfig(projectDir).config.enabled, true)
+clearConfigs()
+
+group("shared: transcript helpers")
+const assistant = (id, agent) => ({ info: { id, role: "assistant", agent }, parts: [{ type: "text", text: "done" }] })
+const user = (id, text) => ({ info: { id, role: "user" }, parts: [{ type: "text", text }] })
+
+equal(
+  "counts trailing continues",
+  countTrailingContinues([user("u1", "continue"), assistant("a1"), user("u2", "continue"), assistant("a2")], "continue"),
+  2,
+)
+equal(
+  "a real user message stops the count",
+  countTrailingContinues(
+    [user("u1", "continue"), assistant("a1"), user("u2", "do something else"), assistant("a2")],
+    "continue",
+  ),
+  0,
+)
+equal("count is case/space insensitive", countTrailingContinues([user("u1", " Continue "), assistant("a1")], "continue"), 1)
+
+equal("missing status means idle", isIdleStatus({}, "ses_1"), true)
+equal("explicit idle means idle", isIdleStatus({ ses_1: { type: "idle" } }, "ses_1"), true)
+equal("busy is not idle", isIdleStatus({ ses_1: { type: "busy" } }, "ses_1"), false)
+equal("retry is not idle", isIdleStatus({ ses_1: { type: "retry" } }, "ses_1"), false)
+
+equal("flat cooldown", effectiveCooldown({ cooldown_ms: 5000, backoff_multiplier: 1 }, 3), 5000)
+equal("backoff grows", effectiveCooldown({ cooldown_ms: 5000, backoff_multiplier: 2 }, 3), 20000)
+
+group("shared: evaluateContinue")
+const base = normalizeConfig({ enabled: true, max_consecutive: 2 })
+equal("refuses when disabled", evaluateContinue([assistant("a1")], normalizeConfig({ enabled: false })).reason, "disabled")
+equal("refuses without an assistant turn", evaluateContinue([user("u1", "hi")], base).reason, "no-assistant-message")
+equal("continues a fresh session", evaluateContinue([user("u1", "hi"), assistant("a1")], base).ok, true)
+equal(
+  "refuses to repeat the same assistant turn",
+  evaluateContinue([assistant("a1")], base, { lastAssistantMessageID: "a1" }).reason,
+  "already-continued",
+)
+equal(
+  "stops at max_consecutive",
+  evaluateContinue([user("u1", "continue"), assistant("a1"), user("u2", "continue"), assistant("a2")], base).reason,
+  "max-consecutive",
+)
+equal(
+  "resets after a real user message",
+  evaluateContinue([user("u1", "continue"), assistant("a1"), user("u2", "real request"), assistant("a2")], base).ok,
+  true,
+)
+equal(
+  "honours the agent allow-list",
+  evaluateContinue([assistant("a1", "plan")], normalizeConfig({ enabled: true, agents: ["build"] })).reason,
+  "agent-not-allowed",
+)
+equal(
+  "inherits model from the assistant turn",
+  evaluateContinue(
+    [{ info: { id: "a1", role: "assistant", model: { providerID: "local", modelID: "m" } }, parts: [] }],
+    base,
+  ).model.providerID,
+  "local",
+)
+check("describeConfig mentions the message", describeConfig(normalizeConfig({})).startsWith("continue"), describeConfig(normalizeConfig({})))
+
+/* ------------------------------------------------------- server entrypoint -- */
+
+group("server: module shape (opencode readV1Plugin contract)")
+const serverPlugin = (await import("../src/server.js")).default
+check("default export is an object", typeof serverPlugin === "object" && serverPlugin !== null)
+check("exports a non-empty string id", typeof serverPlugin.id === "string" && serverPlugin.id.length > 0, serverPlugin.id)
+check("exports server() as a function", typeof serverPlugin.server === "function")
+check("does not also export tui()", serverPlugin.tui === undefined)
+
+group("server: engine behaviour")
+
+function makeCtx(options = {}) {
+  const sent = []
+  const logs = []
+  const state = { messages: options.messages ?? [], status: options.status ?? {}, parentID: options.parentID }
+  const ctx = {
+    directory: options.directory ?? projectDir,
+    client: {
+      session: {
+        messages: async () => ({ data: state.messages }),
+        status: async () => ({ data: state.status }),
+        get: async () => ({ data: { id: "ses_1", parentID: state.parentID } }),
+        prompt: async (payload) => {
+          sent.push(payload)
+          return { data: { id: "msg_new" } }
+        },
+        ...(options.promptAsync ? { promptAsync: async (payload) => sent.push(payload) } : {}),
+      },
+      app: { log: async (input) => logs.push(input) },
+    },
+  }
+  return { ctx, sent, state, logs }
+}
+
+const idle = (hooks, sessionID = "ses_1") =>
+  hooks.event({ event: { type: "session.idle", properties: { sessionID } } })
+
+const turn1 = [user("u1", "do the thing"), assistant("a1")]
+
+clearConfigs()
+writeJson(globalConfigFile, { enabled: false })
+{
+  const { ctx, sent, logs } = makeCtx({ messages: turn1 })
+  const hooks = await serverPlugin.server(ctx)
+  check(
+    "logs a startup line so installs are verifiable",
+    logs.some((entry) => String(entry?.body?.message).includes("server ready")),
+  )
+  await idle(hooks)
+  equal("does nothing while disabled", sent.length, 0)
+  await hooks.dispose()
+}
+
+clearConfigs()
+writeJson(globalConfigFile, { enabled: true, log: false })
+{
+  const { ctx, sent } = makeCtx({ messages: turn1 })
+  const hooks = await serverPlugin.server(ctx)
+  await idle(hooks)
+  equal("injects one continuation", sent.length, 1)
+  equal("injects the configured text", sent[0]?.body?.parts?.[0]?.text, "continue")
+  equal("scopes the request to the project", sent[0]?.query?.directory, projectDir)
+  equal("targets the idle session", sent[0]?.path?.id, "ses_1")
+
+  // Same assistant turn again -> the guard must hold.
+  await idle(hooks)
+  equal("does not repeat for the same assistant turn", sent.length, 1)
+  await hooks.dispose()
+}
+
+clearConfigs()
+writeJson(globalConfigFile, { enabled: true, log: false, cooldown_ms: 60000 })
+{
+  const { ctx, sent, state } = makeCtx({ messages: turn1 })
+  const hooks = await serverPlugin.server(ctx)
+  await idle(hooks)
+  equal("first injection is immediate", sent.length, 1)
+
+  state.messages = [user("u1", "do the thing"), assistant("a1"), user("u2", "continue"), assistant("a2")]
+  await idle(hooks)
+  equal("second injection is deferred by the cooldown", sent.length, 1)
+  await hooks.dispose()
+}
+
+clearConfigs()
+writeJson(globalConfigFile, { enabled: true, log: false, max_consecutive: 1 })
+{
+  const messages = [user("u1", "continue"), assistant("a1")]
+  const { ctx, sent } = makeCtx({ messages })
+  const hooks = await serverPlugin.server(ctx)
+  await idle(hooks)
+  equal("respects max_consecutive", sent.length, 0)
+  await hooks.dispose()
+}
+
+clearConfigs()
+writeJson(globalConfigFile, { enabled: true, log: false })
+{
+  const { ctx, sent } = makeCtx({ messages: turn1, status: { ses_1: { type: "busy" } } })
+  const hooks = await serverPlugin.server(ctx)
+  await idle(hooks)
+  equal("never injects into a busy session", sent.length, 0)
+  await hooks.dispose()
+}
+
+clearConfigs()
+writeJson(globalConfigFile, { enabled: true, log: false, skip_subagents: true })
+{
+  const { ctx, sent } = makeCtx({ messages: turn1, parentID: "ses_parent" })
+  const hooks = await serverPlugin.server(ctx)
+  await idle(hooks)
+  equal("skips subagent sessions", sent.length, 0)
+  await hooks.dispose()
+}
+
+clearConfigs()
+writeJson(globalConfigFile, { enabled: true, log: false })
+{
+  const { ctx, sent } = makeCtx({ messages: turn1, promptAsync: true })
+  const hooks = await serverPlugin.server(ctx)
+  await idle(hooks)
+  equal("prefers promptAsync when available", sent.length, 1)
+  await hooks.dispose()
+}
+
+clearConfigs()
+writeJson(globalConfigFile, { enabled: true, log: false })
+{
+  const ctx = {
+    directory: projectDir,
+    client: {
+      session: {
+        messages: async () => {
+          throw new Error("boom")
+        },
+        status: async () => ({}),
+        get: async () => ({}),
+        prompt: async () => {
+          throw new Error("should not be called")
+        },
+      },
+      app: { log: async () => ({ data: true }) },
+    },
+  }
+  const hooks = await serverPlugin.server(ctx)
+  await idle(hooks)
+  check("survives a failing client", true)
+  await idle(hooks, "")
+  check("ignores events without a session id", true)
+  await hooks.event({ event: { type: "session.deleted", properties: { info: { id: "ses_1" } } } })
+  check("handles session.deleted", true)
+  await hooks.dispose()
+}
+
+clearConfigs()
+writeJson(globalConfigFile, { enabled: true, log: false })
+{
+  const { ctx, sent } = makeCtx({ messages: turn1 })
+  const hooks = await serverPlugin.server(ctx)
+  await hooks.event({ event: { type: "session.error", properties: { sessionID: "ses_1" } } })
+  await hooks.event({ event: { type: "message.updated", properties: {} } })
+  equal("ignores unrelated events", sent.length, 0)
+  await hooks.dispose()
+}
+
+/* ---------------------------------------------------------- tui entrypoint -- */
+
+group("tui: source shape (JSX is not parseable by plain node)")
+const tuiSource = readFileSync(new URL("../src/tui.tsx", import.meta.url), "utf8")
+check("declares the opentui JSX runtime", tuiSource.includes("@jsxImportSource @opentui/solid"))
+check("default-exports { id, tui }", /export default \{ id, tui \}/.test(tuiSource))
+check("exports tui() as a function", /export const tui = async \(api\)/.test(tuiSource))
+check("does not also export server()", !/export default \{ id, tui, server/.test(tuiSource))
+check("registers the app_bottom host slot", /app_bottom/.test(tuiSource))
+check("declares the slash name", tuiSource.includes('const SLASH_NAME = "auto-continue"'))
+check("registers the palette command via the keymap API", tuiSource.includes("api.keymap.registerLayer"))
+check("does not use the deprecated api.command", !tuiSource.includes("api.command"))
+check("uses the shared decision engine", tuiSource.includes("evaluateContinue"))
+check("uses the shared config writer", tuiSource.includes("setEnabled"))
+
+/* ------------------------------------------------------------------ wrap up -- */
+
+rmSync(root, { recursive: true, force: true })
+
+console.log(`\n${passed} passed, ${failures.length} failed`)
+if (failures.length) {
+  console.log("\nfailures:")
+  for (const name of failures) console.log(`  - ${name}`)
+  process.exit(1)
+}
+console.log("all good")

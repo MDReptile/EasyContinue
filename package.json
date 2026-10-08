@@ -1,0 +1,36 @@
+{
+  "name": "opencode-easy-continue",
+  "version": "1.0.0",
+  "description": "Auto-continue for opencode: keeps long tasks moving, with a /auto-continue slash command and a live status indicator.",
+  "type": "module",
+  "license": "MIT",
+  "main": "./src/server.js",
+  "exports": {
+    ".": "./src/server.js",
+    "./server": "./src/server.js",
+    "./tui": "./src/tui.tsx"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node test/validate.mjs",
+    "test:tui": "node test/tui-smoke.mjs",
+    "install:local": "node scripts/install.mjs"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "auto-continue",
+    "tui"
+  ],
+  "peerDependencies": {
+    "@opencode-ai/plugin": "*"
+  },
+  "peerDependenciesMeta": {
+    "@opencode-ai/plugin": {
+      "optional": true
+    }
+  }
+}

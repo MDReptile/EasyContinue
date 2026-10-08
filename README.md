@@ -1,0 +1,228 @@
+# EasyContinue
+
+An [opencode](https://opencode.ai) plugin that automatically sends a continuation prompt when
+an agent session goes idle, so long multi-step tasks keep moving without you retyping
+`continue`.
+
+It is a rewrite of [`hjzccc/opencode-auto-continue`](https://github.com/hjzccc/opencode-auto-continue)
+with two things the original lacks:
+
+| | original | EasyContinue |
+|---|---|---|
+| Enable / disable | edit a JSON file, restart opencode | **`/auto-continue` slash command**, applied immediately |
+| Visibility | none | **live status line** at the bottom of the TUI |
+| Counter | in-memory | derived from the transcript, so it survives restarts |
+| Cooldown | fixed | optional exponential backoff |
+| Subagent sessions | continued | skipped by default |
+| Immediate effect | no | turning it on continues an already-idle session |
+
+## Install
+
+```bash
+npm run install:local
+```
+
+That copies the plugin to `<config>/plugins/easy-continue` (i.e.
+`~/.config/opencode/plugins/easy-continue` on Linux/macOS, `C:\Users\<you>\.config\opencode\plugins\easy-continue`
+on Windows) and registers it in **two** config files:
+
+```jsonc
+// <config>/opencode.json   -> the server half (the auto-continue engine)
+{ "plugin": ["./plugins/easy-continue"] }
+```
+
+```jsonc
+// <config>/tui.json        -> the TUI half (slash command + status line)
+{ "$schema": "https://opencode.ai/tui.json", "plugin": ["./plugins/easy-continue"] }
+```
+
+Both are required. opencode's server runtime reads plugins from `opencode.json`, but the TUI
+runtime reads them from `tui.json` (`ConfigPaths.fileInDirectory(config, "tui")`). Listing the
+plugin only in `opencode.json` loads the engine but silently omits the command and the indicator.
+
+`.bak` copies are written before either file is touched. Preview with
+`npm run install:local -- --dry-run`.
+
+### The original plugin is removed for you
+
+`opencode-auto-continue` injects the same message on the same `session.idle` event, so leaving
+it enabled would double every continuation. The installer detects it in your `plugin` array and
+removes it:
+
+```
+config:      added "./plugins/easy-continue"
+config:      removed legacy plugin "opencode-auto-continue"
+config:      wrote ~/.config/opencode/opencode.json
+```
+
+Unrelated plugins and other config keys are left alone. Pass `--keep-legacy` if you want to keep
+both (you'll get doubled continuations).
+
+Your existing `~/.config/opencode/auto-continue.json` is **reused as-is** — both plugins read the
+same filename and the same keys. If it says `"enabled": true`, EasyContinue starts enabled and
+the status line will read `● auto-continue on` on first launch.
+
+<details>
+<summary>Installing by hand</summary>
+
+1. Copy `src/`, `package.json` and `tsconfig.json` into `~/.config/opencode/plugins/easy-continue/`.
+2. Add `"./plugins/easy-continue"` to the `plugin` array in `~/.config/opencode/opencode.json`,
+   and delete `"opencode-auto-continue"` from it.
+3. Restart opencode.
+
+The relative path is resolved against the config file that declares it, so it works no matter
+where you start opencode from.
+
+</details>
+
+## Usage
+
+### Toggle it
+
+Type `/auto-continue` in the prompt (aliases: `/ac`, `/autocontinue`), or pick
+**Toggle auto-continue** from the command palette. A toast confirms the new state.
+
+The switch is written straight to the config file, so it survives restarts and is picked up by
+the running server immediately.
+
+### See the state
+
+A status line is rendered in opencode's `app_bottom` slot, visible on every screen:
+
+```
+  ● auto-continue on  continue · max 5 · 10s
+```
+
+```
+  ○ auto-continue off  /auto-continue to enable
+```
+
+`●` is shown in the theme's success colour when enabled, `○` in the muted colour when disabled.
+The line also reflects the active settings, and updates if you edit the config file by hand
+(it re-reads on every `session.idle`).
+
+## Configuration
+
+`<project>/.opencode/auto-continue.json` overrides
+`<config>/auto-continue.json`. `.jsonc` (with comments) is supported for both.
+
+```json
+{
+  "enabled": true,
+  "message": "continue",
+  "cooldown_ms": 10000,
+  "backoff_multiplier": 1,
+  "max_consecutive": 5,
+  "skip_subagents": true,
+  "agents": null,
+  "log": true
+}
+```
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | `boolean` | `false` | Master switch. Toggled by `/auto-continue`. |
+| `message` | `string` | `"continue"` | Text injected as a user message. |
+| `cooldown_ms` | `number` | `10000` | Minimum delay between two consecutive continuations. |
+| `backoff_multiplier` | `number` | `1` | `cooldown_ms` grows by this factor per consecutive continuation. `2` gives 10s, 20s, 40s… |
+| `max_consecutive` | `number` | `5` | Stop after this many continuations with no real user input. `0` = unlimited. |
+| `skip_subagents` | `boolean` | `true` | Ignore child/subagent sessions. |
+| `agents` | `string[] \| null` | `null` | Only auto-continue for these agents, e.g. `["build"]`. |
+| `log` | `boolean` | `true` | Log each injection to the opencode log (`service=easy-continue`). |
+
+The slash command writes `enabled` into whichever file is currently in effect, creating the
+global one if neither exists. Other keys are preserved. A `.jsonc` file is never rewritten
+(that would drop your comments) — the flag goes to a sibling `.json` instead.
+
+## How it works
+
+opencode loads a plugin package through two independent entrypoints, so this package ships two
+halves that share one config file:
+
+```
+package.json
+  exports["./server"] -> src/server.js   runs in the opencode server
+  exports["./tui"]    -> src/tui.tsx     runs in the TUI process
+```
+
+Because the two runtimes read different config files, the package is listed in both
+`opencode.json` (server) and `tui.json` (TUI) — each runtime then resolves only its own
+entrypoint from `exports`, which is why one package can supply both halves without them
+colliding.
+
+**`src/server.js`** subscribes to the `event` hook. On every `session.idle` it:
+
+1. re-reads the config (so a toggle or a hand edit applies at once)
+2. skips subagent sessions when `skip_subagents` is set
+3. loads the transcript and decides via `evaluateContinue()` in `src/shared.js`
+4. re-checks that the session is still idle — the cooldown may have deferred us, and
+   `busy`/`retry` sessions are never interrupted
+5. sends the continuation with the agent and model of the last assistant turn, so context
+   continuity is preserved
+
+Guards against runaway loops:
+
+- the transcript tail is scanned for consecutive `continue` messages; `max_consecutive` caps them
+  and any real user message resets the count
+- the same assistant turn is never continued twice
+- the cooldown (optionally backed off) is enforced, with a deferred re-check rather than a blind
+  sleep
+- per-session state is dropped on `session.deleted` and swept after an hour of silence
+
+**`src/tui.tsx`** registers the `/auto-continue` command through
+`api.keymap.registerLayer` and renders the indicator into the `app_bottom` host slot. When you
+switch auto-continue on while the current session is already idle, it kicks the session once
+using the same decision function, so the feature feels immediate.
+
+**`src/shared.js`** holds the config reader/writer and the pure decision logic used by both
+halves, which is what keeps them in agreement without any IPC.
+
+## Development
+
+```bash
+npm test          # 71 assertions: helpers, config precedence, the engine, module shapes
+npm run test:tui  # 36 assertions: drives the real TUI plugin against stubbed renderer modules
+```
+
+`npm run test:tui` transpiles `src/tui.tsx` with esbuild (fetched via `npx`, so it needs network
+access the first time) and executes it against stand-ins for `solid-js` and
+`@opentui/solid/jsx-runtime`.
+
+## Troubleshooting
+
+**Check the log first.** Both halves write a line to the opencode log at startup, so you can
+tell exactly which half loaded:
+
+```bash
+grep -a 'easy-continue\|server ready\|tui ready' ~/.local/share/opencode/log/opencode.log | tail
+```
+
+On Windows the log is at `C:\Users\<you>\.local\share\opencode\log\opencode.log`.
+
+- `server ready (enabled=…)` → the engine loaded (listed in `opencode.json`).
+- `tui ready: /auto-continue registered, app_bottom slot mounted` → the command and indicator
+  loaded (listed in `tui.json`).
+
+If you only see `server ready`, the plugin is missing from `tui.json`. Re-run the installer.
+
+**The command does not appear.** Restart opencode after installing — plugins load at startup.
+Check that `./plugins/easy-continue` is in the `plugin` array of **`tui.json`** (not just
+`opencode.json`).
+
+**The status line is missing.** The `app_bottom` slot renders between the session view and the
+bottom bar, so it needs one free row; try resizing or scrolling. The command still works without
+the indicator.
+
+**It continues too often.** Lower `max_consecutive`, raise `cooldown_ms`, or set
+`backoff_multiplier` to `2`.
+
+**It stops too early.** `max_consecutive` is counted from the transcript. If your agent ends
+turns by writing `continue` itself, or you keep typing it by hand, the count looks higher than
+it is — change `message` to something distinctive like `"keep going"`.
+
+**Two plugins are fighting.** If you installed with `--keep-legacy`, both auto-continue plugins
+are active. Re-run `npm run install:local` without the flag to remove the old one.
+
+## License
+
+MIT
