@@ -173,7 +173,7 @@ console.log("\ntui: registration")
   const command = captured.commands[0]
   equal("command lives in the palette namespace", command.namespace, "palette")
   equal("slash name", command.slashName, "auto-continue")
-  equal("slash aliases", JSON.stringify(command.slashAliases), '["ac","autocontinue"]')
+  equal("slash aliases", JSON.stringify(command.slashAliases), '["autocontinue","ac","easycontinue","ec"]')
   equal("command category", command.category, "EasyContinue")
   check("command has a run handler", typeof command.run === "function")
 
@@ -184,7 +184,8 @@ console.log("\ntui: registration")
   )
 
   const off = textOf(slotPlugin.slots.app_bottom())
-  check("indicator shows the off state", off.includes("auto-continue off"), off)
+  check("indicator is branded", off.includes("EasyContinue"), off)
+  check("indicator shows the off state", off.includes("OFF"), off)
   check("indicator advertises the slash command", off.includes("/auto-continue"), off)
 
   command.run()
@@ -195,14 +196,14 @@ console.log("\ntui: registration")
   check("toast names the file", String(captured.toasts[0].message).includes("auto-continue.json"))
 
   const on = textOf(slotPlugin.slots.app_bottom())
-  check("indicator flips to on", on.includes("auto-continue on"), on)
+  check("indicator flips to on", on.includes("EasyContinue") && on.includes("ON"), on)
   check("indicator shows the active settings", on.includes("continue"), on)
 
   command.run()
   await settle()
   equal("toggle off persisted", readEnabled(), false)
   equal("second toast", captured.toasts[1].variant, "warning")
-  check("indicator flips back off", textOf(slotPlugin.slots.app_bottom()).includes("auto-continue off"))
+  check("indicator flips back off", textOf(slotPlugin.slots.app_bottom()).includes("OFF"))
 }
 
 console.log("\ntui: kick-on-enable")
@@ -254,11 +255,11 @@ console.log("\ntui: external edits are picked up on session.idle")
   const { api, captured } = makeApi()
   await plugin.tui(api)
   const slotPlugin = captured.slots[0]
-  check("starts off", textOf(slotPlugin.slots.app_bottom()).includes("auto-continue off"))
+  check("starts off", textOf(slotPlugin.slots.app_bottom()).includes("OFF"))
 
   setConfig({ enabled: true })
   captured.events[0].handler()
-  check("picks up the external change", textOf(slotPlugin.slots.app_bottom()).includes("auto-continue on"))
+  check("picks up the external change", textOf(slotPlugin.slots.app_bottom()).includes("ON"))
 }
 
 /* ----------------------------------------------------------------- wrap up -- */

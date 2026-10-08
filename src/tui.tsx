@@ -18,8 +18,8 @@ import { describeConfig, evaluateContinue, isIdleStatus, loadConfig, setEnabled,
 const id = "easy-continue"
 const COMMAND_NAME = "easy-continue.toggle"
 const SLASH_NAME = "auto-continue"
-const SLASH_ALIASES = ["ac", "autocontinue"]
-const COMMAND_TITLE = "Toggle auto-continue"
+const SLASH_ALIASES = ["autocontinue", "ac", "easycontinue", "ec"]
+const COMMAND_TITLE = "EasyContinue — toggle auto-continue"
 const COMMAND_DESC = "Enable or disable automatic continuation when a session goes idle"
 
 export const tui = async (api) => {
@@ -39,9 +39,8 @@ export const tui = async (api) => {
     return (
       <box width="100%" flexShrink={0} flexDirection="row" gap={1} paddingLeft={2} paddingRight={2}>
         <text fg={on() ? theme().success : theme().textMuted}>{on() ? "●" : "○"}</text>
-        <text fg={on() ? theme().text : theme().textMuted}>
-          {on() ? "auto-continue on" : "auto-continue off"}
-        </text>
+        <text fg={on() ? theme().success : theme().textMuted}>EasyContinue</text>
+        <text fg={on() ? theme().text : theme().textMuted}>{on() ? "ON" : "OFF"}</text>
         <text fg={theme().textMuted}>{on() ? describeConfig(config()) : `/${SLASH_NAME} to enable`}</text>
       </box>
     )

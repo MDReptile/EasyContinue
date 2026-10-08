@@ -50,9 +50,11 @@ it enabled would double every continuation. The installer detects it in your `pl
 removes it:
 
 ```
-config:      added "./plugins/easy-continue"
-config:      removed legacy plugin "opencode-auto-continue"
-config:      wrote ~/.config/opencode/opencode.json
+opencode.json   added "./plugins/easy-continue"
+opencode.json   removed legacy plugin "opencode-auto-continue"
+opencode.json   wrote ~/.config/opencode/opencode.json
+tui.json        added "./plugins/easy-continue"
+tui.json        wrote ~/.config/opencode/tui.json
 ```
 
 Unrelated plugins and other config keys are left alone. Pass `--keep-legacy` if you want to keep
@@ -60,14 +62,15 @@ both (you'll get doubled continuations).
 
 Your existing `~/.config/opencode/auto-continue.json` is **reused as-is** — both plugins read the
 same filename and the same keys. If it says `"enabled": true`, EasyContinue starts enabled and
-the status line will read `● auto-continue on` on first launch.
+the status line will read `● EasyContinue ON` on first launch.
 
 <details>
 <summary>Installing by hand</summary>
 
 1. Copy `src/`, `package.json` and `tsconfig.json` into `~/.config/opencode/plugins/easy-continue/`.
-2. Add `"./plugins/easy-continue"` to the `plugin` array in `~/.config/opencode/opencode.json`,
-   and delete `"opencode-auto-continue"` from it.
+2. Add `"./plugins/easy-continue"` to the `plugin` array in **both**
+   `~/.config/opencode/opencode.json` (server half) and `~/.config/opencode/tui.json` (TUI half),
+   and delete `"opencode-auto-continue"` from `opencode.json`.
 3. Restart opencode.
 
 The relative path is resolved against the config file that declares it, so it works no matter
@@ -79,8 +82,9 @@ where you start opencode from.
 
 ### Toggle it
 
-Type `/auto-continue` in the prompt (aliases: `/ac`, `/autocontinue`), or pick
-**Toggle auto-continue** from the command palette. A toast confirms the new state.
+Type `/auto-continue` in the prompt (aliases: `/autocontinue`, `/ac`, `/easycontinue`, `/ec`), or
+pick **EasyContinue — toggle auto-continue** from the command palette. A toast confirms the new
+state.
 
 The switch is written straight to the config file, so it survives restarts and is picked up by
 the running server immediately.
@@ -90,11 +94,11 @@ the running server immediately.
 A status line is rendered in opencode's `app_bottom` slot, visible on every screen:
 
 ```
-  ● auto-continue on  continue · max 5 · 10s
+  ● EasyContinue ON  continue · max 5 · 10s
 ```
 
 ```
-  ○ auto-continue off  /auto-continue to enable
+  ○ EasyContinue OFF  /auto-continue to enable
 ```
 
 `●` is shown in the theme's success colour when enabled, `○` in the muted colour when disabled.
@@ -225,4 +229,4 @@ are active. Re-run `npm run install:local` without the flag to remove the old on
 
 ## License
 
-MIT
+[MIT](LICENSE)

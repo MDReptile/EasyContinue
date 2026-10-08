@@ -40,7 +40,7 @@ log(`config dir:  ${configDir}`)
 if (!dryRun) {
   rmSync(targetDir, { recursive: true, force: true })
   mkdirSync(targetDir, { recursive: true })
-  for (const entry of ["src", "package.json", "tsconfig.json", "README.md"]) {
+  for (const entry of ["src", "package.json", "tsconfig.json", "README.md", "LICENSE"]) {
     const from = join(packageRoot, entry)
     if (!existsSync(from)) continue
     cpSync(from, join(targetDir, entry), { recursive: true })
@@ -140,5 +140,5 @@ if (keepLegacy && (serverConfig.found.length || tuiConfig.found.length)) {
 }
 
 console.log("")
-console.log("Done. Restart opencode, then use /auto-continue (or /ac) to toggle it.")
+console.log("Done. Restart opencode, then use /auto-continue (or /ec) to toggle it.")
 console.log("The current state is always visible in the status line at the bottom of the TUI.")
