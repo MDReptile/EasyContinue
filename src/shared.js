@@ -3,7 +3,7 @@
  *
  * Imported by both entrypoints:
  *   - src/server.js  (server runtime: watches session.idle and injects the continuation)
- *   - src/tui.tsx    (TUI runtime: /auto-continue slash command + bottom status indicator)
+ *   - src/tui.tsx    (TUI runtime: /easycontinue slash command + bottom status indicator)
  *
  * The two runtimes live in different processes, so all shared state goes through the
  * on-disk config file rather than memory.
@@ -17,7 +17,7 @@ export const CONFIG_BASENAME = "auto-continue"
 const CONFIG_EXTENSIONS = [".json", ".jsonc"]
 
 export const DEFAULT_CONFIG = {
-  /** Master switch. Toggled by the /auto-continue slash command. */
+  /** Master switch. Toggled by the /easycontinue slash command. */
   enabled: false,
   /** Text injected as a user message to resume the agent. */
   message: "continue",

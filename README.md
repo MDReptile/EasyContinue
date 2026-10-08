@@ -9,7 +9,7 @@ with two things the original lacks:
 
 | | original | EasyContinue |
 |---|---|---|
-| Enable / disable | edit a JSON file, restart opencode | **`/auto-continue` slash command**, applied immediately |
+| Enable / disable | edit a JSON file, restart opencode | **`/easycontinue` slash command**, applied immediately |
 | Visibility | none | **live status line** at the bottom of the TUI |
 | Counter | in-memory | derived from the transcript, so it survives restarts |
 | Cooldown | fixed | optional exponential backoff |
@@ -82,7 +82,7 @@ where you start opencode from.
 
 ### Toggle it
 
-Type `/auto-continue` in the prompt (aliases: `/autocontinue`, `/ac`, `/easycontinue`, `/ec`), or
+Type `/easycontinue` in the prompt (aliases: `/ec`, `/auto-continue`, `/autocontinue`, `/ac`), or
 pick **EasyContinue — toggle auto-continue** from the command palette. A toast confirms the new
 state.
 
@@ -98,7 +98,7 @@ A status line is rendered in opencode's `app_bottom` slot, visible on every scre
 ```
 
 ```
-  ○ EasyContinue OFF  /auto-continue to enable
+  ○ EasyContinue OFF  /easycontinue to enable
 ```
 
 `●` is shown in the theme's success colour when enabled, `○` in the muted colour when disabled.
@@ -125,7 +125,7 @@ The line also reflects the active settings, and updates if you edit the config f
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `enabled` | `boolean` | `false` | Master switch. Toggled by `/auto-continue`. |
+| `enabled` | `boolean` | `false` | Master switch. Toggled by `/easycontinue`. |
 | `message` | `string` | `"continue"` | Text injected as a user message. |
 | `cooldown_ms` | `number` | `10000` | Minimum delay between two consecutive continuations. |
 | `backoff_multiplier` | `number` | `1` | `cooldown_ms` grows by this factor per consecutive continuation. `2` gives 10s, 20s, 40s… |
@@ -173,7 +173,7 @@ Guards against runaway loops:
   sleep
 - per-session state is dropped on `session.deleted` and swept after an hour of silence
 
-**`src/tui.tsx`** registers the `/auto-continue` command through
+**`src/tui.tsx`** registers the `/easycontinue` command through
 `api.keymap.registerLayer` and renders the indicator into the `app_bottom` host slot. When you
 switch auto-continue on while the current session is already idle, it kicks the session once
 using the same decision function, so the feature feels immediate.
@@ -204,7 +204,7 @@ grep -a 'easy-continue\|server ready\|tui ready' ~/.local/share/opencode/log/ope
 On Windows the log is at `C:\Users\<you>\.local\share\opencode\log\opencode.log`.
 
 - `server ready (enabled=…)` → the engine loaded (listed in `opencode.json`).
-- `tui ready: /auto-continue registered, app_bottom slot mounted` → the command and indicator
+- `tui ready: /easycontinue registered, app_bottom slot mounted` → the command and indicator
   loaded (listed in `tui.json`).
 
 If you only see `server ready`, the plugin is missing from `tui.json`. Re-run the installer.

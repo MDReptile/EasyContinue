@@ -1,7 +1,7 @@
 {
   "name": "opencode-easy-continue",
   "version": "1.0.0",
-  "description": "Auto-continue for opencode: keeps long tasks moving, with a /auto-continue slash command and a live status indicator.",
+  "description": "EasyContinue for opencode: keeps long tasks moving, with an /easycontinue slash command and a live status indicator.",
   "type": "module",
   "main": "./src/server.js",
   "exports": {
@@ -21,6 +21,7 @@
   "keywords": [
     "opencode",
     "opencode-plugin",
+    "easycontinue",
     "auto-continue",
     "tui"
   ],

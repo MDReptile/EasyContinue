@@ -140,5 +140,5 @@ if (keepLegacy && (serverConfig.found.length || tuiConfig.found.length)) {
 }
 
 console.log("")
-console.log("Done. Restart opencode, then use /auto-continue (or /ec) to toggle it.")
+console.log("Done. Restart opencode, then use /easycontinue (or /ec) to toggle it.")
 console.log("The current state is always visible in the status line at the bottom of the TUI.")

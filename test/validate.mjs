@@ -354,7 +354,7 @@ check("default-exports { id, tui }", /export default \{ id, tui \}/.test(tuiSour
 check("exports tui() as a function", /export const tui = async \(api\)/.test(tuiSource))
 check("does not also export server()", !/export default \{ id, tui, server/.test(tuiSource))
 check("registers the app_bottom host slot", /app_bottom/.test(tuiSource))
-check("declares the slash name", tuiSource.includes('const SLASH_NAME = "auto-continue"'))
+check("declares the slash name", tuiSource.includes('const SLASH_NAME = "easycontinue"'))
 check("registers the palette command via the keymap API", tuiSource.includes("api.keymap.registerLayer"))
 check("does not use the deprecated api.command", !tuiSource.includes("api.command"))
 check("uses the shared decision engine", tuiSource.includes("evaluateContinue"))

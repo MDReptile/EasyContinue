@@ -3,7 +3,7 @@
  * EasyContinue - TUI entrypoint.
  *
  * Adds the two things the original auto-continue plugin lacks:
- *   1. a `/auto-continue` slash command (aliases `/ac`, `/autocontinue`) to toggle it
+ *   1. an `/easycontinue` slash command (aliases `/ec`, `/auto-continue`) to toggle it
  *   2. a persistent status line in the `app_bottom` host slot showing on/off state
  *
  * Exported as `default { id, tui }` because opencode resolves a plugin package's
@@ -17,8 +17,8 @@ import { describeConfig, evaluateContinue, isIdleStatus, loadConfig, setEnabled,
 
 const id = "easy-continue"
 const COMMAND_NAME = "easy-continue.toggle"
-const SLASH_NAME = "auto-continue"
-const SLASH_ALIASES = ["autocontinue", "ac", "easycontinue", "ec"]
+const SLASH_NAME = "easycontinue"
+const SLASH_ALIASES = ["ec", "auto-continue", "autocontinue", "ac"]
 const COMMAND_TITLE = "EasyContinue — toggle auto-continue"
 const COMMAND_DESC = "Enable or disable automatic continuation when a session goes idle"
 
