@@ -283,6 +283,11 @@ function makeCtx(options = {}) {
 const idle = (hooks, sessionID = "ses_1") =>
   hooks.event({ event: { type: "session.idle", properties: { sessionID } } })
 
+const say = (hooks, text, sessionID = "ses_1") =>
+  hooks["chat.message"]({ sessionID }, { parts: [{ type: "text", text }] })
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
 const turn1 = [user("u1", "do the thing"), assistant("a1")]
 
 clearConfigs()
@@ -408,6 +413,79 @@ writeJson(globalConfigFile, { enabled: true, log: false })
   await hooks.event({ event: { type: "session.error", properties: { sessionID: "ses_1" } } })
   await hooks.event({ event: { type: "message.updated", properties: {} } })
   equal("ignores unrelated events", sent.length, 0)
+  await hooks.dispose()
+}
+
+group("server: user input cancels a deferred continuation")
+
+const afterTurn = [user("u1", "go"), assistant("a1"), user("u2", "continue"), assistant("a2")]
+
+clearConfigs()
+writeJson(globalConfigFile, { enabled: true, log: false, cooldown_ms: 60 })
+{
+  const { ctx, sent, state } = makeCtx({ messages: turn1 })
+  const hooks = await serverPlugin.server(ctx)
+  check("exposes a chat.message hook", typeof hooks["chat.message"] === "function")
+
+  await idle(hooks)
+  equal("first continuation is immediate", sent.length, 1)
+
+  state.messages = afterTurn
+  await idle(hooks)
+  equal("next continuation is deferred by the cooldown", sent.length, 1)
+
+  // The user types something real while our timer is still pending.
+  await say(hooks, "hold on, I want to change something")
+  await sleep(180)
+
+  equal("a real user message cancels the pending continuation", sent.length, 1)
+  await hooks.dispose()
+}
+
+clearConfigs()
+writeJson(globalConfigFile, { enabled: true, log: false, cooldown_ms: 60 })
+{
+  const { ctx, sent, state } = makeCtx({ messages: turn1 })
+  const hooks = await serverPlugin.server(ctx)
+
+  await idle(hooks)
+  state.messages = afterTurn
+  await idle(hooks)
+  equal("deferred before the own-message check", sent.length, 1)
+
+  // opencode delivering the message we just injected must NOT reset our own cooldown.
+  await say(hooks, "continue")
+  await sleep(180)
+
+  equal("our own injection does not cancel its own cooldown", sent.length, 2)
+  await hooks.dispose()
+}
+
+clearConfigs()
+writeJson(globalConfigFile, { enabled: true, log: false, cooldown_ms: 60 })
+{
+  const { ctx, sent, state } = makeCtx({ messages: turn1 })
+  const hooks = await serverPlugin.server(ctx)
+
+  await idle(hooks)
+  state.messages = afterTurn
+  await idle(hooks)
+  equal("deferred again before the backoff check", sent.length, 1)
+
+  // A real message resets lastConsecutive, so the next deferred wait uses the base cooldown.
+  await say(hooks, "different text")
+  await sleep(180)
+  equal("still cancelled after the backoff reset", sent.length, 1)
+  await hooks.dispose()
+}
+
+clearConfigs()
+writeJson(globalConfigFile, { enabled: true, log: false, cooldown_ms: 60 })
+{
+  const { ctx, sent } = makeCtx({ messages: turn1 })
+  const hooks = await serverPlugin.server(ctx)
+  await say(hooks, "message for a session we have never seen")
+  check("a chat.message for an unknown session is ignored", true)
   await hooks.dispose()
 }
 

@@ -4,6 +4,9 @@
  * Watches `session.idle` and injects a continuation message so long multi-step tasks keep
  * moving without the user having to type "continue" over and over.
  *
+ * Also watches `chat.message`, so a real message from the user cancels any deferred continuation
+ * and restarts the cooldown rather than having a "continue" land next to it.
+ *
  * Exported as `default { id, server }` because opencode resolves a plugin package's
  * `exports["./server"]` entrypoint for the server runtime (see packages/opencode/src/plugin/shared.ts).
  */
@@ -13,6 +16,7 @@ import {
   evaluateContinue,
   isIdleStatus,
   loadConfig,
+  messageText,
   unwrap,
 } from "./shared.js"
 
@@ -21,9 +25,15 @@ const id = PLUGIN_ID
 /** Forget per-session bookkeeping after this much inactivity. */
 const STALE_MS = 60 * 60 * 1000
 
+/**
+ * How long an injected continuation is still recognisable as ours when it comes back through the
+ * `chat.message` hook. Bounded so a message we never see come back cannot swallow real input later.
+ */
+const OWN_MESSAGE_WINDOW_MS = 10 * 1000
+
 export const server = async (ctx) => {
   const directory = ctx.directory
-  /** @type {Map<string, {lastInjectedAt: number, lastConsecutive: number, lastAssistantMessageID: string|undefined, inFlight: boolean, timer: any, touchedAt: number}>} */
+  /** @type {Map<string, {lastInjectedAt: number, lastConsecutive: number, lastAssistantMessageID: string|undefined, lastInjectedText: string|undefined, lastInjectedTextUntil: number, inFlight: boolean, timer: any, touchedAt: number}>} */
   const states = new Map()
 
   async function writeLog(level, message, extra) {
@@ -41,6 +51,8 @@ export const server = async (ctx) => {
         lastInjectedAt: 0,
         lastConsecutive: 0,
         lastAssistantMessageID: undefined,
+        lastInjectedText: undefined,
+        lastInjectedTextUntil: 0,
         inFlight: false,
         timer: undefined,
         touchedAt: Date.now(),
@@ -157,6 +169,9 @@ export const server = async (ctx) => {
       state.lastAssistantMessageID = decision.messageID
       state.lastInjectedAt = Date.now()
       state.lastConsecutive = decision.consecutive + 1
+      // Remembered so the `chat.message` hook can tell our own injection apart from real input.
+      state.lastInjectedText = config.message.trim()
+      state.lastInjectedTextUntil = Date.now() + OWN_MESSAGE_WINDOW_MS
       state.touchedAt = Date.now()
 
       if (config.log) {
@@ -199,6 +214,44 @@ export const server = async (ctx) => {
     await inject(sessionID, "idle")
   }
 
+  /**
+   * A message from the user ends the current burst: cancel any deferred continuation and restart
+   * the cooldown clock, so a "continue" can never land alongside something the user just sent.
+   *
+   * Our own injected continuation also arrives here as a user message, so it is recognised by its
+   * text (within a short window) and skipped. Without that, every injection would immediately
+   * reset `lastConsecutive`, which would stop the backoff from ever growing.
+   */
+  async function onUserMessage(input, output) {
+    try {
+      const sessionID = input?.sessionID
+      if (typeof sessionID !== "string" || !sessionID) return
+
+      const state = states.get(sessionID)
+      if (!state) return
+
+      const own =
+        Boolean(state.lastInjectedText) &&
+        Date.now() <= state.lastInjectedTextUntil &&
+        messageText({ parts: output?.parts }) === state.lastInjectedText
+
+      if (own) {
+        state.lastInjectedText = undefined
+        state.lastInjectedTextUntil = 0
+        return
+      }
+
+      clearTimer(state)
+      state.lastInjectedAt = Date.now()
+      state.lastConsecutive = 0
+      state.lastInjectedText = undefined
+      state.lastInjectedTextUntil = 0
+      state.touchedAt = Date.now()
+    } catch {
+      // A hook must never throw back into opencode.
+    }
+  }
+
   async function onEvent({ event }) {
     if (!event || typeof event !== "object") return
 
@@ -232,6 +285,7 @@ export const server = async (ctx) => {
 
   return {
     event: onEvent,
+    "chat.message": onUserMessage,
     async dispose() {
       for (const state of states.values()) clearTimer(state)
       states.clear()

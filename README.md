@@ -153,9 +153,24 @@ fallback, so an existing setup keeps working, but new writes always go to `easyc
 | `agents` | `string[] \| null` | `null` | Only continue for these agents, e.g. `["build"]`. |
 | `log` | `boolean` | `true` | Log each injection to the opencode log (`service=easy-continue`). |
 
-The slash command writes `enabled` into whichever file is currently in effect, creating the
-global one if neither exists. Other keys are preserved. A `.jsonc` file is never rewritten
-(that would drop your comments) — the flag goes to a sibling `.json` instead.
+The toggle writes `enabled` into the canonical file next to the highest-precedence config that
+exists, creating the global one if there is none. Other keys are preserved. A `.jsonc` file is
+never rewritten (that would drop your comments) — the flag goes to a sibling `.json` instead.
+
+### About `cooldown_ms`
+
+It is a floor on how often continuations can fire in a session, not a delay before the first one —
+enabling while idle continues immediately. If a session goes idle again sooner than `cooldown_ms`
+after the last continuation, that one is *deferred* to a timer rather than dropped. When the timer
+fires it re-checks everything — the config, whether the session is still idle, and whether you have
+typed since — so a pending cooldown can never inject into a stale session.
+
+`backoff_multiplier` stretches that floor as a burst goes on: with `cooldown_ms: 10000` and
+`backoff_multiplier: 2`, the gaps before the 1st, 2nd, 3rd and 4th continuations are 0s, 10s, 20s
+and 40s.
+
+Sending a message yourself clears the cooldown and cancels anything pending, so you always take
+precedence over the plugin.
 
 ## How it works
 
@@ -190,6 +205,9 @@ Guards against runaway loops:
 - the same assistant turn is never continued twice
 - the cooldown (optionally backed off) is enforced, with a deferred re-check rather than a blind
   sleep
+- a message from **you** cancels any deferred continuation and restarts the cooldown, so a
+  `continue` never lands alongside something you just sent (it also resets the backoff, since your
+  message ends the current burst)
 - per-session state is dropped on `session.deleted` and swept after an hour of silence
 
 **`src/tui.tsx`** registers the `/easycontinue` command through
