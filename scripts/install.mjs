@@ -139,6 +139,33 @@ if (keepLegacy && (serverConfig.found.length || tuiConfig.found.length)) {
   console.log("Both plugins inject on session.idle, so expect doubled continuations.")
 }
 
+/* ------------------------------------------------------ config file migration -- */
+
+/**
+ * The settings file was renamed from auto-continue.json to easycontinue.json. The plugin still
+ * reads the old name, so this is only about having one canonical file to edit from now on; the
+ * original is left in place.
+ */
+function migrateConfigFile() {
+  const label = "easycontinue.json".padEnd(15)
+  const oldFile = join(configDir, "auto-continue.json")
+  const newFile = join(configDir, "easycontinue.json")
+
+  if (existsSync(newFile)) {
+    log(`${label} already present`)
+    return
+  }
+  if (!existsSync(oldFile)) {
+    log(`${label} created on first use`)
+    return
+  }
+  if (!dryRun) cpSync(oldFile, newFile)
+  log(`${label} carried over from auto-continue.json`)
+}
+
+migrateConfigFile()
+
 console.log("")
 console.log("Done. Restart opencode, then use /easycontinue (or /ec) to toggle it.")
+console.log("Use /EditEasyContinueConfig to open the config file in your editor.")
 console.log("The current state is always visible in the status line at the bottom of the TUI.")

@@ -4,7 +4,8 @@
  *
  * Adds the two things the original auto-continue plugin lacks:
  *   1. an `/easycontinue` slash command (aliases `/ec`, `/auto-continue`) to toggle it
- *   2. a persistent status line in the `app_bottom` host slot showing on/off state
+ *   2. an `/EditEasyContinueConfig` command that opens the config file in your OS editor
+ *   3. a persistent status line in the `app_bottom` host slot showing on/off state
  *
  * Exported as `default { id, tui }` because opencode resolves a plugin package's
  * `exports["./tui"]` entrypoint for the TUI runtime.
@@ -13,14 +14,19 @@
  * to the same config file both halves read.
  */
 import { createSignal } from "solid-js"
-import { describeConfig, evaluateContinue, isIdleStatus, loadConfig, setEnabled, unwrap } from "./shared.js"
+import { describeConfig, ensureConfigFile, evaluateContinue, isIdleStatus, loadConfig, setEnabled, unwrap } from "./shared.js"
 
 const id = "easy-continue"
 const COMMAND_NAME = "easy-continue.toggle"
 const SLASH_NAME = "easycontinue"
 const SLASH_ALIASES = ["ec", "auto-continue", "autocontinue", "ac"]
-const COMMAND_TITLE = "EasyContinue — toggle auto-continue"
-const COMMAND_DESC = "Enable or disable automatic continuation when a session goes idle"
+const COMMAND_TITLE = "EasyContinue"
+const COMMAND_DESC = "Turn automatic continuation on or off for idle sessions"
+const EDIT_COMMAND_NAME = "easy-continue.edit-config"
+const EDIT_SLASH_NAME = "EditEasyContinueConfig"
+const EDIT_SLASH_ALIASES = ["editeasycontinueconfig", "ecconfig"]
+const EDIT_COMMAND_TITLE = "EasyContinue — edit config"
+const EDIT_COMMAND_DESC = "Open the EasyContinue config file in your default editor"
 
 export const tui = async (api) => {
   const projectDir = () => api.state.path?.directory || api.state.path?.worktree || process.cwd()
@@ -59,7 +65,7 @@ export const tui = async (api) => {
   /* ---------------------------------------------------------------- toggle -- */
 
   /**
-   * When auto-continue is switched on while the current session is already sitting idle,
+   * When EasyContinue is switched on while the current session is already sitting idle,
    * nothing would happen until the next idle event - so kick it once, using exactly the
    * same decision rules as the server half.
    */
@@ -121,10 +127,59 @@ export const tui = async (api) => {
     if (next) await kickCurrentSession()
   }
 
+  /* ---------------------------------------------------------- edit config -- */
+
+  /**
+   * Opens the config file in the OS default editor. EasyContinue never edits the file from
+   * inside the TUI - this is only a shortcut to the real file on disk, created first if missing.
+   */
+  async function openConfig() {
+    let file
+    try {
+      file = ensureConfigFile(projectDir())
+    } catch (error) {
+      api.ui.toast({
+        variant: "error",
+        title: "EasyContinue",
+        message: `Could not create the config file: ${String(error)}`,
+      })
+      return
+    }
+
+    const reportFailure = (error) => {
+      api.ui.toast({
+        variant: "error",
+        title: "EasyContinue",
+        message: `Could not open an editor: ${String(error)}`,
+      })
+    }
+
+    try {
+      // Imported lazily: failing to load a node builtin must not stop the plugin from loading.
+      const { spawn } = await import("node:child_process")
+      const platform = process.platform
+      // `start` treats the first quoted argument as a window title, hence the empty string.
+      const child =
+        platform === "win32"
+          ? spawn("cmd", ["/c", "start", "", file], { detached: true, stdio: "ignore" })
+          : spawn(platform === "darwin" ? "open" : "xdg-open", [file], { detached: true, stdio: "ignore" })
+
+      child.on("error", reportFailure)
+      child.unref()
+      api.ui.toast({ variant: "info", title: "EasyContinue", message: `Opening ${file}`, duration: 4000 })
+    } catch (error) {
+      reportFailure(error)
+    }
+  }
+
   /* --------------------------------------------------------------- command -- */
 
   const runToggle = () => {
     void toggle()
+  }
+
+  const runEditConfig = () => {
+    void openConfig()
   }
 
   api.keymap.registerLayer({
@@ -138,6 +193,16 @@ export const tui = async (api) => {
         slashName: SLASH_NAME,
         slashAliases: SLASH_ALIASES,
         run: runToggle,
+      },
+      {
+        namespace: "palette",
+        name: EDIT_COMMAND_NAME,
+        title: EDIT_COMMAND_TITLE,
+        desc: EDIT_COMMAND_DESC,
+        category: "EasyContinue",
+        slashName: EDIT_SLASH_NAME,
+        slashAliases: EDIT_SLASH_ALIASES,
+        run: runEditConfig,
       },
     ],
   })

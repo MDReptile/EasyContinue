@@ -11,6 +11,7 @@ with two things the original lacks:
 |---|---|---|
 | Enable / disable | edit a JSON file, restart opencode | **`/easycontinue` slash command**, applied immediately |
 | Visibility | none | **live status line** at the bottom of the TUI |
+| Reaching the config | find the file yourself | **`/EditEasyContinueConfig`** opens it in your editor |
 | Counter | in-memory | derived from the transcript, so it survives restarts |
 | Cooldown | fixed | optional exponential backoff |
 | Subagent sessions | continued | skipped by default |
@@ -27,7 +28,7 @@ That copies the plugin to `<config>/plugins/easy-continue` (i.e.
 on Windows) and registers it in **two** config files:
 
 ```jsonc
-// <config>/opencode.json   -> the server half (the auto-continue engine)
+// <config>/opencode.json   -> the server half (the continuation engine)
 { "plugin": ["./plugins/easy-continue"] }
 ```
 
@@ -60,9 +61,10 @@ tui.json        wrote ~/.config/opencode/tui.json
 Unrelated plugins and other config keys are left alone. Pass `--keep-legacy` if you want to keep
 both (you'll get doubled continuations).
 
-Your existing `~/.config/opencode/auto-continue.json` is **reused as-is** — both plugins read the
-same filename and the same keys. If it says `"enabled": true`, EasyContinue starts enabled and
-the status line will read `● EasyContinue ON` on first launch.
+Your existing `~/.config/opencode/auto-continue.json` from the original plugin is **carried
+forward**: the installer copies it to `easycontinue.json` (leaving the original in place), and the
+plugin still reads the old name as a lower-precedence fallback. If it says `"enabled": true` then
+EasyContinue starts enabled and the status line reads `● EasyContinue ON` on first launch.
 
 <details>
 <summary>Installing by hand</summary>
@@ -80,14 +82,28 @@ where you start opencode from.
 
 ## Usage
 
+Both commands appear in the command palette under **EasyContinue**.
+
+| Command | Aliases | What it does |
+|---|---|---|
+| `/easycontinue` | `/ec`, `/auto-continue`, `/autocontinue`, `/ac` | Turn automatic continuation on or off |
+| `/EditEasyContinueConfig` | `/editeasycontinueconfig`, `/ecconfig` | Open the config file in your OS editor |
+
 ### Toggle it
 
-Type `/easycontinue` in the prompt (aliases: `/ec`, `/auto-continue`, `/autocontinue`, `/ac`), or
-pick **EasyContinue — toggle auto-continue** from the command palette. A toast confirms the new
-state.
+Type `/easycontinue` (or just `/ec`). A toast confirms the new state.
 
 The switch is written straight to the config file, so it survives restarts and is picked up by
 the running server immediately.
+
+### Edit the config
+
+`/EditEasyContinueConfig` opens the config file in whatever app your OS associates with `.json` —
+VS Code, Notepad, and so on. If the file does not exist yet it is created first, seeded with all
+of your resolved settings, so there is always something complete to edit.
+
+This is only a shortcut to the real file on disk: EasyContinue never edits it from inside the TUI.
+Changes are picked up on the next `session.idle`.
 
 ### See the state
 
@@ -107,8 +123,11 @@ The line also reflects the active settings, and updates if you edit the config f
 
 ## Configuration
 
-`<project>/.opencode/auto-continue.json` overrides
-`<config>/auto-continue.json`. `.jsonc` (with comments) is supported for both.
+`<project>/.opencode/easycontinue.json` overrides `<config>/easycontinue.json`. `.jsonc` (with
+comments) is supported for both.
+
+The file was previously called `auto-continue.json`. That name is still read as a lower-precedence
+fallback, so an existing setup keeps working, but new writes always go to `easycontinue.json`.
 
 ```json
 {
@@ -131,7 +150,7 @@ The line also reflects the active settings, and updates if you edit the config f
 | `backoff_multiplier` | `number` | `1` | `cooldown_ms` grows by this factor per consecutive continuation. `2` gives 10s, 20s, 40s… |
 | `max_consecutive` | `number` | `5` | Stop after this many continuations with no real user input. `0` = unlimited. |
 | `skip_subagents` | `boolean` | `true` | Ignore child/subagent sessions. |
-| `agents` | `string[] \| null` | `null` | Only auto-continue for these agents, e.g. `["build"]`. |
+| `agents` | `string[] \| null` | `null` | Only continue for these agents, e.g. `["build"]`. |
 | `log` | `boolean` | `true` | Log each injection to the opencode log (`service=easy-continue`). |
 
 The slash command writes `enabled` into whichever file is currently in effect, creating the
@@ -175,7 +194,7 @@ Guards against runaway loops:
 
 **`src/tui.tsx`** registers the `/easycontinue` command through
 `api.keymap.registerLayer` and renders the indicator into the `app_bottom` host slot. When you
-switch auto-continue on while the current session is already idle, it kicks the session once
+switch EasyContinue on while the current session is already idle, it kicks the session once
 using the same decision function, so the feature feels immediate.
 
 **`src/shared.js`** holds the config reader/writer and the pure decision logic used by both
@@ -224,5 +243,5 @@ the indicator.
 turns by writing `continue` itself, or you keep typing it by hand, the count looks higher than
 it is — change `message` to something distinctive like `"keep going"`.
 
-**Two plugins are fighting.** If you installed with `--keep-legacy`, both auto-continue plugins
-are active. Re-run `npm run install:local` without the flag to remove the old one.
+**Two plugins are fighting.** If you installed with `--keep-legacy`, both plugins are still active.
+Re-run `npm run install:local` without the flag to remove the old one.

@@ -11,15 +11,20 @@
  */
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 
 import {
+  CONFIG_BASENAME,
   DEFAULT_CONFIG,
+  configFilesIn,
+  configTargetFile,
   countTrailingContinues,
   describeConfig,
   effectiveCooldown,
+  ensureConfigFile,
   evaluateContinue,
   isIdleStatus,
+  isLegacyConfigPath,
   loadConfig,
   normalizeConfig,
   setEnabled,
@@ -58,15 +63,17 @@ mkdirSync(join(projectDir, ".opencode"), { recursive: true })
 // src/shared.js resolves the global config dir from XDG_CONFIG_HOME at call time.
 process.env.XDG_CONFIG_HOME = configHome
 
-const globalConfigFile = join(configHome, "opencode", "auto-continue.json")
-const projectConfigFile = join(projectDir, ".opencode", "auto-continue.json")
+const globalConfigFile = join(configHome, "opencode", "easycontinue.json")
+const projectConfigFile = join(projectDir, ".opencode", "easycontinue.json")
+const legacyGlobalConfigFile = join(configHome, "opencode", "auto-continue.json")
+const legacyProjectConfigFile = join(projectDir, ".opencode", "auto-continue.json")
 
 function writeJson(file, value) {
   writeFileSync(file, JSON.stringify(value, null, 2) + "\n", "utf8")
 }
 
 function clearConfigs() {
-  for (const file of [globalConfigFile, projectConfigFile]) {
+  for (const file of [globalConfigFile, projectConfigFile, legacyGlobalConfigFile, legacyProjectConfigFile]) {
     rmSync(file, { force: true })
   }
 }
@@ -116,6 +123,65 @@ rmSync(projectConfigFile, { force: true })
 const created = setEnabled(projectDir, true)
 equal("creates the global file when none exists", created, globalConfigFile)
 equal("created file is enabled", loadConfig(projectDir).config.enabled, true)
+clearConfigs()
+
+group("shared: legacy filename migration")
+clearConfigs()
+writeJson(legacyGlobalConfigFile, { enabled: true, message: "old name", max_consecutive: 3 })
+loaded = loadConfig(projectDir)
+equal("legacy file is still read", loaded.config.message, "old name")
+equal("legacy flag is reported", loaded.legacy, true)
+
+writeJson(globalConfigFile, { message: "new name" })
+loaded = loadConfig(projectDir)
+equal("canonical file wins over legacy", loaded.config.message, "new name")
+equal("legacy keys still merge through", loaded.config.max_consecutive, 3)
+equal("effective file is the canonical one", loaded.file, globalConfigFile)
+
+// Toggling a legacy-only setup must write the canonical name beside it, never edit the legacy file.
+rmSync(globalConfigFile, { force: true })
+const migrated = setEnabled(projectDir, false)
+equal("toggle targets the canonical filename", migrated, globalConfigFile)
+equal("legacy file is left untouched", JSON.parse(readFileSync(legacyGlobalConfigFile, "utf8")).message, "old name")
+equal("legacy keys survive the toggle", loadConfig(projectDir).config.max_consecutive, 3)
+equal("toggle wins for enabled", loadConfig(projectDir).config.enabled, false)
+
+equal("isLegacyConfigPath recognises the old name", isLegacyConfigPath(legacyGlobalConfigFile), true)
+equal("isLegacyConfigPath rejects the new name", isLegacyConfigPath(globalConfigFile), false)
+
+// ensureConfigFile backs the /EditEasyContinueConfig command.
+rmSync(globalConfigFile, { force: true })
+const ensured = ensureConfigFile(projectDir)
+equal("ensureConfigFile returns the canonical path", ensured, globalConfigFile)
+const seeded = JSON.parse(readFileSync(ensured, "utf8"))
+equal("seeded file inherits the legacy message", seeded.message, "old name")
+equal("seeded file is complete", Object.keys(seeded).length, Object.keys(DEFAULT_CONFIG).length)
+equal("ensureConfigFile is idempotent", ensureConfigFile(projectDir), ensured)
+
+clearConfigs()
+group("shared: config path helpers")
+equal("configTargetFile defaults to the global dir", configTargetFile(projectDir), globalConfigFile)
+equal("configTargetFile uses the canonical basename", basename(configTargetFile(projectDir)), CONFIG_BASENAME + ".json")
+
+writeJson(projectConfigFile, { enabled: false })
+equal("configTargetFile follows the effective directory", configTargetFile(projectDir), projectConfigFile)
+
+rmSync(projectConfigFile, { force: true })
+writeJson(projectConfigFile.replace(".json", ".jsonc"), {})
+equal(
+  "configFilesIn orders legacy .json < legacy .jsonc < new .json < new .jsonc",
+  JSON.stringify(configFilesIn(join(projectDir, ".opencode")).map((file) => basename(file))),
+  JSON.stringify(["easycontinue.jsonc"]),
+)
+rmSync(projectConfigFile.replace(".json", ".jsonc"), { force: true })
+
+writeJson(projectConfigFile, {})
+writeJson(legacyProjectConfigFile, {})
+equal(
+  "configFilesIn lists legacy before canonical",
+  JSON.stringify(configFilesIn(join(projectDir, ".opencode")).map((file) => basename(file))),
+  JSON.stringify(["auto-continue.json", "easycontinue.json"]),
+)
 clearConfigs()
 
 group("shared: transcript helpers")
@@ -359,6 +425,17 @@ check("registers the palette command via the keymap API", tuiSource.includes("ap
 check("does not use the deprecated api.command", !tuiSource.includes("api.command"))
 check("uses the shared decision engine", tuiSource.includes("evaluateContinue"))
 check("uses the shared config writer", tuiSource.includes("setEnabled"))
+check("declares the edit slash name", tuiSource.includes('const EDIT_SLASH_NAME = "EditEasyContinueConfig"'))
+check("opens the config with the OS editor", tuiSource.includes('import("node:child_process")'))
+check(
+  "registers two palette commands",
+  (tuiSource.match(/namespace: "palette"/g) ?? []).length === 2,
+  String((tuiSource.match(/namespace: "palette"/g) ?? []).length),
+)
+check(
+  "no slash command carries the old product name",
+  !/slashName: "auto/i.test(tuiSource) && !/slashAliases: \["autocontinue"/i.test(tuiSource),
+)
 
 /* ------------------------------------------------------------------ wrap up -- */
 

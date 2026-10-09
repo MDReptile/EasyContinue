@@ -10,10 +10,13 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { dirname, join } from "node:path"
+import { basename, dirname, join } from "node:path"
 
 export const PLUGIN_ID = "easy-continue"
-export const CONFIG_BASENAME = "auto-continue"
+/** Canonical config filename, without the extension. */
+export const CONFIG_BASENAME = "easycontinue"
+/** Pre-rename filename. Still read so existing settings carry over, never written. */
+export const LEGACY_CONFIG_BASENAME = "auto-continue"
 const CONFIG_EXTENSIONS = [".json", ".jsonc"]
 
 export const DEFAULT_CONFIG = {
@@ -21,11 +24,11 @@ export const DEFAULT_CONFIG = {
   enabled: false,
   /** Text injected as a user message to resume the agent. */
   message: "continue",
-  /** Minimum delay between two consecutive auto-continues (ms). */
+  /** Minimum delay between two consecutive continuations (ms). */
   cooldown_ms: 10000,
-  /** cooldown_ms grows by this factor after every consecutive auto-continue (1 = flat). */
+  /** cooldown_ms grows by this factor after every consecutive continuation (1 = flat). */
   backoff_multiplier: 1,
-  /** Give up after this many consecutive auto-continues with no real user input. */
+  /** Give up after this many consecutive continuations with no real user input. */
   max_consecutive: 5,
   /** Ignore subagent/child sessions (they are usually driven by their parent). */
   skip_subagents: true,
@@ -52,13 +55,30 @@ export function configDirs(projectDir) {
   return dirs
 }
 
-/** First existing config file inside `dir`, or null. */
+/**
+ * Config files present in `dir`, lowest precedence first.
+ *
+ * The legacy `auto-continue.json` name is still honoured so a config written for the original
+ * plugin keeps working, but the canonical `easycontinue.json` always wins when both exist.
+ */
+export function configFilesIn(dir) {
+  const names = [
+    ...CONFIG_EXTENSIONS.map((ext) => LEGACY_CONFIG_BASENAME + ext),
+    ...CONFIG_EXTENSIONS.map((ext) => CONFIG_BASENAME + ext),
+  ]
+  return names.map((name) => join(dir, name)).filter(existsSync)
+}
+
+/** True when `file` uses the legacy pre-rename filename. */
+export function isLegacyConfigPath(file) {
+  const name = basename(file)
+  return CONFIG_EXTENSIONS.some((ext) => name === LEGACY_CONFIG_BASENAME + ext)
+}
+
+/** Highest-precedence config file inside `dir`, or null. */
 export function findConfigFile(dir) {
-  for (const ext of CONFIG_EXTENSIONS) {
-    const file = join(dir, CONFIG_BASENAME + ext)
-    if (existsSync(file)) return file
-  }
-  return null
+  const files = configFilesIn(dir)
+  return files.length ? files[files.length - 1] : null
 }
 
 /* ------------------------------------------------------------------ parse -- */
@@ -159,23 +179,25 @@ export function normalizeConfig(raw) {
 
 /**
  * Resolve the effective config.
- * Precedence: project `.opencode/auto-continue.json` > global config dir > defaults.
+ * Precedence, lowest to highest: global dir < project `.opencode` dir, and within a directory
+ * `auto-continue.*` < `easycontinue.*`.
  *
- * Returns `{ config, file, files }` where `file` is the highest-precedence file that
- * exists (i.e. the one a toggle should edit).
+ * Returns `{ config, file, files, legacy }` where `file` is the highest-precedence file that
+ * exists and `legacy` says whether any of them used the old filename.
  */
 export function loadConfig(projectDir) {
-  const dirs = configDirs(projectDir)
-  const files = dirs.map(findConfigFile)
+  const ordered = [] // lowest precedence first
+  for (const dir of configDirs(projectDir).toReversed()) ordered.push(...configFilesIn(dir))
 
   let merged = { ...DEFAULT_CONFIG }
-  for (let i = files.length - 1; i >= 0; i--) {
-    const file = files[i]
-    if (!file) continue
-    merged = normalizeConfig({ ...merged, ...readConfigFile(file) })
-  }
+  for (const file of ordered) merged = normalizeConfig({ ...merged, ...readConfigFile(file) })
 
-  return { config: normalizeConfig(merged), file: files.find(Boolean) ?? null, files }
+  return {
+    config: normalizeConfig(merged),
+    file: ordered.length ? ordered[ordered.length - 1] : null,
+    files: ordered,
+    legacy: ordered.some(isLegacyConfigPath),
+  }
 }
 
 /** Convenience wrapper when only the config object is needed. */
@@ -186,20 +208,39 @@ export function readConfig(projectDir) {
 /* ------------------------------------------------------------------- save -- */
 
 /**
- * Persist `enabled` and return the path that was written.
+ * The file a write should target: always the canonical name, next to the highest-precedence
+ * file that currently exists (so it shadows a legacy config rather than editing it), and in
+ * the global config dir when nothing exists yet.
  *
- * Edits the effective config file when one exists, otherwise creates the global one.
- * A `.jsonc` file is never rewritten (that would drop the user's comments) - the flag
- * goes to a sibling `.json` instead, which wins for that single key.
+ * Writing a sibling `.json` rather than the file itself also means a hand-written `.jsonc`
+ * never has its comments destroyed.
  */
-export function setEnabled(projectDir, enabled) {
+export function configTargetFile(projectDir) {
   const { file } = loadConfig(projectDir)
-  let target = file ?? join(globalConfigDir(), CONFIG_BASENAME + ".json")
-  if (target.endsWith(".jsonc")) target = target.slice(0, -".jsonc".length) + ".json"
+  return join(file ? dirname(file) : globalConfigDir(), CONFIG_BASENAME + ".json")
+}
 
+/** Persist `enabled` and return the path that was written. */
+export function setEnabled(projectDir, enabled) {
+  const target = configTargetFile(projectDir)
   const existing = existsSync(target) ? readConfigFile(target) : {}
   mkdirSync(dirname(target), { recursive: true })
   writeFileSync(target, JSON.stringify({ ...existing, enabled }, null, 2) + "\n", "utf8")
+  return target
+}
+
+/**
+ * Create the target config file if it does not exist yet, seeded with the fully resolved
+ * settings, and return its path. Used by the "edit config" command so there is always a
+ * complete file to open.
+ */
+export function ensureConfigFile(projectDir) {
+  const target = configTargetFile(projectDir)
+  if (!existsSync(target)) {
+    const { config } = loadConfig(projectDir)
+    mkdirSync(dirname(target), { recursive: true })
+    writeFileSync(target, JSON.stringify(config, null, 2) + "\n", "utf8")
+  }
   return target
 }
 

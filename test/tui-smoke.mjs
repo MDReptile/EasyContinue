@@ -99,7 +99,7 @@ mkdirSync(join(configHome, "opencode"), { recursive: true })
 mkdirSync(projectDir, { recursive: true })
 process.env.XDG_CONFIG_HOME = configHome
 
-const globalConfigFile = join(configHome, "opencode", "auto-continue.json")
+const globalConfigFile = join(configHome, "opencode", "easycontinue.json")
 const setConfig = (value) => writeFileSync(globalConfigFile, JSON.stringify(value, null, 2) + "\n", "utf8")
 const readEnabled = () => JSON.parse(readFileSync(globalConfigFile, "utf8")).enabled
 setConfig({ enabled: false })
@@ -144,6 +144,9 @@ function makeApi(options = {}) {
 }
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 40))
+
+/** The toggle command, addressed by name so a registration reorder cannot silently break tests. */
+const toggleCommand = (captured) => captured.commands.find((item) => item.name === "easy-continue.toggle")
 const turn = [
   { info: { id: "u1", role: "user" }, parts: [{ type: "text", text: "hi" }] },
   { info: { id: "a1", role: "assistant", agent: "build" }, parts: [{ type: "text", text: "done" }] },
@@ -169,13 +172,35 @@ console.log("\ntui: registration")
   check("slot plugin targets app_bottom", typeof slotPlugin?.slots?.app_bottom === "function")
   check("slot plugin is ordered", typeof slotPlugin?.order === "number")
 
-  equal("registers exactly one command", captured.commands.length, 1)
-  const command = captured.commands[0]
+  equal("registers both commands", captured.commands.length, 2)
+  const command = captured.commands.find((item) => item.name === "easy-continue.toggle")
+  const editCommand = captured.commands.find((item) => item.name === "easy-continue.edit-config")
+  check("toggle command is registered", Boolean(command))
+  check("edit-config command is registered", Boolean(editCommand))
+
   equal("command lives in the palette namespace", command.namespace, "palette")
   equal("slash name", command.slashName, "easycontinue")
   equal("slash aliases", JSON.stringify(command.slashAliases), '["ec","auto-continue","autocontinue","ac"]')
   equal("command category", command.category, "EasyContinue")
+  check("command title is branded", String(command.title).startsWith("EasyContinue"), command.title)
   check("command has a run handler", typeof command.run === "function")
+
+  equal("edit command namespace", editCommand.namespace, "palette")
+  equal("edit slash name", editCommand.slashName, "EditEasyContinueConfig")
+  equal(
+    "edit slash aliases",
+    JSON.stringify(editCommand.slashAliases),
+    '["editeasycontinueconfig","ecconfig"]',
+  )
+  equal("edit command category", editCommand.category, "EasyContinue")
+  check("edit command has a run handler", typeof editCommand.run === "function")
+
+  const slashNames = captured.commands.map((item) => item.slashName)
+  check(
+    "no command is named after the old plugin",
+    !slashNames.some((name) => String(name).toLowerCase().includes("auto")),
+    JSON.stringify(slashNames),
+  )
 
   equal("subscribes to session.idle", captured.events[0]?.type, "session.idle")
   check(
@@ -193,7 +218,7 @@ console.log("\ntui: registration")
   equal("toggle persisted to disk", readEnabled(), true)
   equal("toggle showed one toast", captured.toasts.length, 1)
   equal("toast variant", captured.toasts[0].variant, "success")
-  check("toast names the file", String(captured.toasts[0].message).includes("auto-continue.json"))
+  check("toast names the file", String(captured.toasts[0].message).includes("easycontinue.json"))
 
   const on = textOf(slotPlugin.slots.app_bottom())
   check("indicator flips to on", on.includes("EasyContinue") && on.includes("ON"), on)
@@ -211,7 +236,7 @@ console.log("\ntui: kick-on-enable")
   setConfig({ enabled: false })
   const { api, captured } = makeApi({ messages: turn })
   await plugin.tui(api)
-  captured.commands[0].run()
+  toggleCommand(captured).run()
   await settle()
   equal("kicks the idle session once", captured.prompts.length, 1)
   equal("kick uses the configured text", captured.prompts[0]?.body?.parts?.[0]?.text, "continue")
@@ -224,7 +249,7 @@ console.log("\ntui: kick is skipped when it should not fire")
   setConfig({ enabled: false })
   const busy = makeApi({ messages: turn, status: { ses_1: { type: "busy" } } })
   await plugin.tui(busy.api)
-  busy.captured.commands[0].run()
+  busy.captured.commands.length && toggleCommand(busy.captured).run()
   await settle()
   equal("no kick while the session is busy", busy.captured.prompts.length, 0)
   equal("but the toggle still persisted", readEnabled(), true)
@@ -237,14 +262,14 @@ console.log("\ntui: kick is skipped when it should not fire")
     ],
   })
   await plugin.tui(exhausted.api)
-  exhausted.captured.commands[0].run()
+  exhausted.captured.commands.length && toggleCommand(exhausted.captured).run()
   await settle()
   equal("no kick past max_consecutive", exhausted.captured.prompts.length, 0)
 
   setConfig({ enabled: false })
   const home = makeApi({ messages: turn, route: { name: "home" } })
   await plugin.tui(home.api)
-  home.captured.commands[0].run()
+  home.captured.commands.length && toggleCommand(home.captured).run()
   await settle()
   equal("no kick from the home screen", home.captured.prompts.length, 0)
 }

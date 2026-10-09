@@ -160,7 +160,7 @@ export const server = async (ctx) => {
       state.touchedAt = Date.now()
 
       if (config.log) {
-        await writeLog("info", `auto-continue #${decision.consecutive + 1} (${trigger})`, {
+        await writeLog("info", `continuation #${decision.consecutive + 1} (${trigger})`, {
           sessionID,
           agent: decision.agent,
           model: decision.model,
