@@ -191,12 +191,8 @@ console.log("\ntui: registration")
   check("command has a run handler", typeof command.run === "function")
 
   equal("edit command namespace", editCommand.namespace, "palette")
-  equal("edit slash name", editCommand.slashName, "EditEasyContinueConfig")
-  equal(
-    "edit slash aliases",
-    JSON.stringify(editCommand.slashAliases),
-    '["editeasycontinueconfig","ecconfig"]',
-  )
+  equal("edit slash name", editCommand.slashName, "editeasycontinueconfig")
+  equal("edit slash aliases", JSON.stringify(editCommand.slashAliases), '["ecconfig"]')
   equal("edit command category", editCommand.category, "EasyContinue")
   check("edit command has a run handler", typeof editCommand.run === "function")
 
@@ -205,6 +201,17 @@ console.log("\ntui: registration")
     "no command is named after the old plugin",
     !slashNames.some((name) => String(name).toLowerCase().includes("auto")),
     JSON.stringify(slashNames),
+  )
+  check(
+    "every slash name is lowercase",
+    slashNames.every((name) => String(name) === String(name).toLowerCase()),
+    JSON.stringify(slashNames),
+  )
+  const aliasNames = captured.commands.flatMap((item) => item.slashAliases ?? [])
+  check(
+    "every slash alias is lowercase",
+    aliasNames.every((name) => String(name) === String(name).toLowerCase()),
+    JSON.stringify(aliasNames),
   )
 
   equal("subscribes to session.idle", captured.events[0]?.type, "session.idle")

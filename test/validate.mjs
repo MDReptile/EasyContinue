@@ -151,7 +151,7 @@ equal("toggle wins for enabled", loadConfig(projectDir).config.enabled, false)
 equal("isLegacyConfigPath recognises the old name", isLegacyConfigPath(legacyGlobalConfigFile), true)
 equal("isLegacyConfigPath rejects the new name", isLegacyConfigPath(globalConfigFile), false)
 
-// ensureConfigFile backs the /EditEasyContinueConfig command.
+// ensureConfigFile backs the /editeasycontinueconfig command.
 rmSync(globalConfigFile, { force: true })
 const ensured = ensureConfigFile(projectDir)
 equal("ensureConfigFile returns the canonical path", ensured, globalConfigFile)
@@ -567,7 +567,7 @@ check("registers the palette command via the keymap API", tuiSource.includes("ap
 check("does not use the deprecated api.command", !tuiSource.includes("api.command"))
 check("uses the shared decision engine", tuiSource.includes("evaluateContinue"))
 check("uses the shared config writer", tuiSource.includes("setEnabled"))
-check("declares the edit slash name", tuiSource.includes('const EDIT_SLASH_NAME = "EditEasyContinueConfig"'))
+check("declares the edit slash name", tuiSource.includes('const EDIT_SLASH_NAME = "editeasycontinueconfig"'))
 check("opens the config with the OS editor", tuiSource.includes('import("node:child_process")'))
 check(
   "registers two palette commands",

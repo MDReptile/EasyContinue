@@ -4,7 +4,7 @@
  *
  * Adds the two things the original auto-continue plugin lacks:
  *   1. an `/easycontinue` slash command (aliases `/ec`, `/auto-continue`) to toggle it
- *   2. an `/EditEasyContinueConfig` command that opens the config file in your OS editor
+ *   2. an `/editeasycontinueconfig` command that opens the config file in your OS editor
  *   3. a persistent status line in the `app_bottom` host slot showing on/off state
  *
  * Exported as `default { id, tui }` because opencode resolves a plugin package's
@@ -32,8 +32,8 @@ const SLASH_ALIASES = ["ec", "auto-continue", "autocontinue", "ac"]
 const COMMAND_TITLE = "EasyContinue"
 const COMMAND_DESC = "Turn automatic continuation on or off for idle sessions"
 const EDIT_COMMAND_NAME = "easy-continue.edit-config"
-const EDIT_SLASH_NAME = "EditEasyContinueConfig"
-const EDIT_SLASH_ALIASES = ["editeasycontinueconfig", "ecconfig"]
+const EDIT_SLASH_NAME = "editeasycontinueconfig"
+const EDIT_SLASH_ALIASES = ["ecconfig"]
 const EDIT_COMMAND_TITLE = "EasyContinue — edit config"
 const EDIT_COMMAND_DESC = "Open the EasyContinue config file in your default editor"
 

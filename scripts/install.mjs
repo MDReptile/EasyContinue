@@ -167,5 +167,5 @@ migrateConfigFile()
 
 console.log("")
 console.log("Done. Restart opencode, then use /easycontinue (or /ec) to toggle it.")
-console.log("Use /EditEasyContinueConfig to open the config file in your editor.")
+console.log("Use /editeasycontinueconfig (or /ecconfig) to open the config file in your editor.")
 console.log("The current state is always visible in the status line at the bottom of the TUI.")

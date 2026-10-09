@@ -11,7 +11,7 @@ with two things the original lacks:
 |---|---|---|
 | Enable / disable | edit a JSON file, restart opencode | **`/easycontinue` slash command**, applied immediately |
 | Visibility | none | **live status line** at the bottom of the TUI |
-| Reaching the config | find the file yourself | **`/EditEasyContinueConfig`** opens it in your editor |
+| Reaching the config | find the file yourself | **`/editeasycontinueconfig`** opens it in your editor |
 | Counter | in-memory | derived from the transcript, so it survives restarts |
 | Cooldown | fixed | optional exponential backoff |
 | Subagent sessions | continued | skipped by default |
@@ -88,7 +88,7 @@ Both commands appear in the command palette under **EasyContinue**.
 | Command | Aliases | What it does |
 |---|---|---|
 | `/easycontinue` | `/ec`, `/auto-continue`, `/autocontinue`, `/ac` | Turn automatic continuation on or off |
-| `/EditEasyContinueConfig` | `/editeasycontinueconfig`, `/ecconfig` | Open the config file in your OS editor |
+| `/editeasycontinueconfig` | `/ecconfig` | Open the config file in your OS editor |
 
 ### Toggle it
 
@@ -99,7 +99,7 @@ the running server immediately.
 
 ### Edit the config
 
-`/EditEasyContinueConfig` opens the config file in whatever app your OS associates with `.json` —
+`/editeasycontinueconfig` opens the config file in whatever app your OS associates with `.json` —
 VS Code, Notepad, and so on. If the file does not exist yet it is created first, seeded with all
 of your resolved settings, so there is always something complete to edit.
 
@@ -179,7 +179,7 @@ directory when there is none. Other keys are preserved. An existing `.jsonc` is 
 that would destroy your comments — so the flag goes to a sibling `.json` instead, which is why
 `.json` outranks `.jsonc` above.
 
-Use `/EditEasyContinueConfig` to open whichever file that is.
+Use `/editeasycontinueconfig` to open whichever file that is.
 
 ### Choosing a `message`
 
@@ -249,7 +249,7 @@ Guards against runaway loops:
   message ends the current burst)
 - per-session state is dropped on `session.deleted` and swept after an hour of silence
 
-**`src/tui.tsx`** registers `/easycontinue` and `/EditEasyContinueConfig` through
+**`src/tui.tsx`** registers `/easycontinue` and `/editeasycontinueconfig` through
 `api.keymap.registerLayer`, and renders the indicator into the `app_bottom` host slot. When you
 switch EasyContinue on while the current session is already idle, it kicks the session once using
 the same decision function, so the feature feels immediate. The config command is just a shortcut:
