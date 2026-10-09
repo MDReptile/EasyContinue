@@ -14,7 +14,16 @@
  * to the same config file both halves read.
  */
 import { createSignal } from "solid-js"
-import { describeConfig, ensureConfigFile, evaluateContinue, isIdleStatus, loadConfig, setEnabled, unwrap } from "./shared.js"
+import {
+  countTrailingContinues,
+  describeConfig,
+  ensureConfigFile,
+  evaluateContinue,
+  isIdleStatus,
+  loadConfig,
+  setEnabled,
+  unwrap,
+} from "./shared.js"
 
 const id = "easy-continue"
 const COMMAND_NAME = "easy-continue.toggle"
@@ -39,6 +48,32 @@ export const tui = async (api) => {
 
   /* ------------------------------------------------------------- indicator -- */
 
+  /**
+   * How many continuations the current session has already spent.
+   *
+   * Measured from the TUI's own synced transcript rather than the server: the two processes share
+   * no memory, and reading the local store avoids a request per render. Only the tail matters, so
+   * this stays correct even if the store is not holding the whole session.
+   *
+   * Returns undefined when there is no current session to measure, and the indicator then falls back
+   * to showing the configured cap on its own.
+   */
+  function sessionUsage() {
+    const current = api.route.current
+    if (!current || current.name !== "session") return undefined
+
+    const sessionID = current.params?.sessionID
+    if (typeof sessionID !== "string" || !sessionID) return undefined
+
+    try {
+      const messages = api.state.session?.messages?.(sessionID) ?? []
+      const withParts = messages.map((info) => ({ info, parts: api.state.part?.(info.id) ?? [] }))
+      return countTrailingContinues(withParts, config().message)
+    } catch {
+      return undefined
+    }
+  }
+
   function Indicator() {
     const theme = () => api.theme.current
     const on = () => config().enabled
@@ -47,7 +82,9 @@ export const tui = async (api) => {
         <text fg={on() ? theme().success : theme().textMuted}>{on() ? "●" : "○"}</text>
         <text fg={on() ? theme().success : theme().textMuted}>EasyContinue</text>
         <text fg={on() ? theme().text : theme().textMuted}>{on() ? "ON" : "OFF"}</text>
-        <text fg={theme().textMuted}>{on() ? describeConfig(config()) : `/${SLASH_NAME} to enable`}</text>
+        <text fg={theme().textMuted}>
+          {on() ? describeConfig(config(), sessionUsage()) : `/${SLASH_NAME} to enable`}
+        </text>
       </box>
     )
   }

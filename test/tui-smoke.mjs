@@ -122,7 +122,12 @@ function makeApi(options = {}) {
   const captured = { slots: [], commands: [], events: [], toasts: [], prompts: [], logs: [] }
   const api = {
     app: { version: "1.18.35" },
-    state: { path: { directory: projectDir, worktree: projectDir, config: join(configHome, "opencode") } },
+    state: {
+      path: { directory: projectDir, worktree: projectDir, config: join(configHome, "opencode") },
+      // Stands in for the TUI's synced transcript, which the indicator reads the budget from.
+      session: { messages: () => options.transcript ?? [] },
+      part: (messageID) => (options.parts ?? {})[messageID] ?? [],
+    },
     theme: { current: { success: "SUCCESS", text: "TEXT", textMuted: "MUTED" } },
     route: { current: options.route ?? { name: "session", params: { sessionID: "ses_1" } } },
     ui: { toast: (input) => captured.toasts.push(input) },
@@ -229,6 +234,44 @@ console.log("\ntui: registration")
   equal("toggle off persisted", readEnabled(), false)
   equal("second toast", captured.toasts[1].variant, "warning")
   check("indicator flips back off", textOf(slotPlugin.slots.app_bottom()).includes("OFF"))
+}
+
+console.log("\ntui: indicator contents")
+{
+  const message = "Continue. Do not stop until all open tasks are complete."
+  setConfig({ enabled: true, max_consecutive: 5, message })
+  const { api, captured } = makeApi({
+    transcript: [
+      { id: "u1", role: "user" },
+      { id: "a1", role: "assistant" },
+      { id: "u2", role: "user" },
+      { id: "a2", role: "assistant" },
+    ],
+    parts: {
+      u1: [{ type: "text", text: "please start" }],
+      a1: [{ type: "text", text: "working" }],
+      u2: [{ type: "text", text: message }],
+      a2: [{ type: "text", text: "still working" }],
+    },
+  })
+  await plugin.tui(api)
+  const line = textOf(captured.slots[0].slots.app_bottom())
+
+  check("the message is truncated to fit", line.includes("Continue. Do n…"), line)
+  check("the rest of the message is not shown", !line.includes("all open tasks"), line)
+  check("the remaining budget is shown", line.includes("4/5 left"), line)
+  check("the cooldown is still shown", line.includes("10s"), line)
+}
+
+console.log("\ntui: indicator falls back to the cap with no current session")
+{
+  setConfig({ enabled: true, max_consecutive: 5 })
+  const { api, captured } = makeApi({ route: { name: "home" } })
+  await plugin.tui(api)
+  const line = textOf(captured.slots[0].slots.app_bottom())
+
+  check("shows the configured cap", line.includes("5 max"), line)
+  check("does not invent a remaining count", !line.includes("left"), line)
 }
 
 console.log("\ntui: kick-on-enable")

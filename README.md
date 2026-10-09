@@ -111,16 +111,24 @@ Changes are picked up on the next `session.idle`.
 A status line is rendered in opencode's `app_bottom` slot, visible on every screen:
 
 ```
-  ● EasyContinue ON  continue · max 5 · 10s
+  ● EasyContinue ON  Continue. Do n… · 2/5 left · 10s
 ```
 
 ```
   ○ EasyContinue OFF  /easycontinue to enable
 ```
 
-`●` is shown in the theme's success colour when enabled, `○` in the muted colour when disabled.
-The line also reflects the active settings, and updates if you edit the config file by hand
-(it re-reads on every `session.idle`).
+- `●` / `○` is the enabled state — success colour when on, muted when off.
+- `Continue. Do n…` is the configured `message`, cut to 15 characters so a long directive cannot
+  swamp the line.
+- `2/5 left` is how many continuations the **current session** can still make before
+  `max_consecutive` stops it, counted from that session's transcript. It reads `unlimited` when
+  `max_consecutive` is `0`, and falls back to just the cap (`5 max`) on the home screen, where there
+  is no session to measure.
+- `10s` is the cooldown, and `x2` appears when `backoff_multiplier` is above `1`.
+
+The line re-reads the config on every `session.idle`, so hand edits, `/easycontinue` and your own
+messages all show up without a refresh.
 
 ## Configuration
 
@@ -157,10 +165,10 @@ and clamped on load, so a typo degrades to the default rather than breaking the 
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `enabled` | `boolean` | `false` | Master switch. Toggled by `/easycontinue`. |
-| `message` | `string` | `"continue"` | Text injected as a user message. |
+| `message` | `string` | `"continue"` | Text injected as a user message. Shown in the status line, cut to 15 characters. |
 | `cooldown_ms` | `number` | `10000` | Minimum delay between two consecutive continuations. |
 | `backoff_multiplier` | `number` | `1` | `cooldown_ms` grows by this factor per consecutive continuation. `2` gives 10s, 20s, 40s… |
-| `max_consecutive` | `number` | `5` | Stop after this many continuations with no real user input. `0` = unlimited. |
+| `max_consecutive` | `number` | `5` | Stop after this many continuations with no real user input. `0` = unlimited. The remainder is shown in the status line. |
 | `skip_subagents` | `boolean` | `true` | Ignore child/subagent sessions. |
 | `agents` | `string[] \| null` | `null` | Only continue for these agents, e.g. `["build"]`. `null` or `[]` = every agent. |
 | `log` | `boolean` | `true` | Log each injection to the opencode log (`service=easy-continue`). |

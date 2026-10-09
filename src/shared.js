@@ -365,10 +365,38 @@ export function unwrap(response) {
   return response
 }
 
-/** One-line summary of the active settings, used by the TUI indicator. */
-export function describeConfig(config) {
-  const bits = [config.message]
-  if (config.max_consecutive > 0) bits.push(`max ${config.max_consecutive}`)
+/**
+ * Longest the configured `message` may be in the status line before it is cut short. A configured
+ * message can be a full sentence, which would swamp a one-line indicator.
+ */
+export const MESSAGE_PREVIEW_LENGTH = 15
+
+/** Trim `text` to `limit` characters, marking a cut with an ellipsis so it stays exactly `limit`. */
+export function truncate(text, limit = MESSAGE_PREVIEW_LENGTH) {
+  const value = typeof text === "string" ? text : String(text ?? "")
+  if (value.length <= limit) return value
+  return value.slice(0, Math.max(0, limit - 1)) + "…"
+}
+
+/**
+ * How much continuation budget is left, e.g. `2/5 left`.
+ *
+ * `used` is how many continuations the current session has already spent. It is omitted when there
+ * is no current session to measure, in which case only the configured cap can be shown.
+ */
+function describeBudget(config, used) {
+  if (config.max_consecutive <= 0) return "unlimited"
+  if (typeof used !== "number" || !Number.isFinite(used)) return `${config.max_consecutive} max`
+  const remaining = Math.max(0, config.max_consecutive - used)
+  return `${remaining}/${config.max_consecutive} left`
+}
+
+/**
+ * One-line summary of the active settings for the TUI indicator, e.g.
+ * `Continue. Do n… · 2/5 left · 10s`.
+ */
+export function describeConfig(config, used) {
+  const bits = [truncate(config.message), describeBudget(config, used)]
   bits.push(`${Math.round(config.cooldown_ms / 1000)}s`)
   if (config.backoff_multiplier > 1) bits.push(`x${config.backoff_multiplier}`)
   return bits.join(" · ")

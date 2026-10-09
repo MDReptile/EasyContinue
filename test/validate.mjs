@@ -16,6 +16,7 @@ import { basename, join } from "node:path"
 import {
   CONFIG_BASENAME,
   DEFAULT_CONFIG,
+  MESSAGE_PREVIEW_LENGTH,
   configFilesIn,
   configTargetFile,
   countTrailingContinues,
@@ -29,6 +30,7 @@ import {
   normalizeConfig,
   setEnabled,
   stripJsonComments,
+  truncate,
 } from "../src/shared.js"
 
 let passed = 0
@@ -269,7 +271,44 @@ equal(
   ).model.providerID,
   "local",
 )
-check("describeConfig mentions the message", describeConfig(normalizeConfig({})).startsWith("continue"), describeConfig(normalizeConfig({})))
+group("shared: indicator text")
+equal("short text is left alone", truncate("continue"), "continue")
+equal("text exactly at the limit is untouched", truncate("123456789012345"), "123456789012345")
+equal("long text is cut to the limit", truncate("Continue. Do not stop").length, MESSAGE_PREVIEW_LENGTH)
+equal("the cut is marked", truncate("Continue. Do not stop"), "Continue. Do n…")
+equal("empty stays empty", truncate(""), "")
+equal("undefined becomes empty", truncate(undefined), "")
+equal("a non-string is coerced", truncate(12345678901234567890).length, MESSAGE_PREVIEW_LENGTH)
+equal("the limit is configurable", truncate("abcdefghij", 4), "abc…")
+
+const indicator = normalizeConfig({ enabled: true, cooldown_ms: 10000, max_consecutive: 5 })
+equal("budget shows the cap when no session is known", describeConfig(indicator).includes("5 max"), true)
+equal("budget shows what is left", describeConfig(indicator, 2).includes("3/5 left"), true)
+equal("budget floors at zero", describeConfig(indicator, 9).includes("0/5 left"), true)
+equal("zero means unlimited", describeConfig(normalizeConfig({ max_consecutive: 0 })).includes("unlimited"), true)
+equal(
+  "the cooldown is still reported",
+  describeConfig(normalizeConfig({ cooldown_ms: 4500, max_consecutive: 5 }), 0).includes("5s"),
+  true,
+)
+equal(
+  "backoff only appears when it does something",
+  describeConfig(normalizeConfig({ backoff_multiplier: 1 })).includes("x1"),
+  false,
+)
+equal(
+  "the whole line",
+  describeConfig(
+    normalizeConfig({
+      enabled: true,
+      message: "Continue. Do not stop until all open tasks are complete.",
+      cooldown_ms: 10000,
+      max_consecutive: 5,
+    }),
+    2,
+  ),
+  "Continue. Do n… · 3/5 left · 10s",
+)
 
 /* ------------------------------------------------------- server entrypoint -- */
 
