@@ -69,7 +69,8 @@ EasyContinue starts enabled and the status line reads `● EasyContinue ON` on f
 <details>
 <summary>Installing by hand</summary>
 
-1. Copy `src/`, `package.json` and `tsconfig.json` into `~/.config/opencode/plugins/easy-continue/`.
+1. Copy the repo contents into `~/.config/opencode/plugins/easy-continue/` — at minimum `src/`,
+   `package.json` and `tsconfig.json` (the last supplies `jsxImportSource` for `src/tui.tsx`).
 2. Add `"./plugins/easy-continue"` to the `plugin` array in **both**
    `~/.config/opencode/opencode.json` (server half) and `~/.config/opencode/tui.json` (TUI half),
    and delete `"opencode-auto-continue"` from `opencode.json`.
@@ -123,11 +124,22 @@ The line also reflects the active settings, and updates if you edit the config f
 
 ## Configuration
 
-`<project>/.opencode/easycontinue.json` overrides `<config>/easycontinue.json`. `.jsonc` (with
-comments) is supported for both.
+Settings come from two places and are merged, with the project file winning:
 
-The file was previously called `auto-continue.json`. That name is still read as a lower-precedence
-fallback, so an existing setup keeps working, but new writes always go to `easycontinue.json`.
+| Location | Scope |
+|---|---|
+| `<config>/easycontinue.json` | global — applies to every project |
+| `<project>/.opencode/easycontinue.json` | project — merged over the global file |
+
+`<config>` is `~/.config/opencode`, or `$XDG_CONFIG_HOME/opencode` when that is set. On Windows it
+is `C:\Users\<you>\.config\opencode`. A project file only needs the keys it wants to change.
+
+Within one directory `.json` beats a `.jsonc` of the same name, and both beat the old
+`auto-continue.json` / `auto-continue.jsonc`. That legacy name is still read so an existing setup
+keeps working, but nothing ever writes to it — new writes always go to `easycontinue.json`.
+
+Everything is optional. With no files at all the defaults below apply, and every value is validated
+and clamped on load, so a typo degrades to the default rather than breaking the plugin.
 
 ```json
 {
@@ -150,12 +162,30 @@ fallback, so an existing setup keeps working, but new writes always go to `easyc
 | `backoff_multiplier` | `number` | `1` | `cooldown_ms` grows by this factor per consecutive continuation. `2` gives 10s, 20s, 40s… |
 | `max_consecutive` | `number` | `5` | Stop after this many continuations with no real user input. `0` = unlimited. |
 | `skip_subagents` | `boolean` | `true` | Ignore child/subagent sessions. |
-| `agents` | `string[] \| null` | `null` | Only continue for these agents, e.g. `["build"]`. |
+| `agents` | `string[] \| null` | `null` | Only continue for these agents, e.g. `["build"]`. `null` or `[]` = every agent. |
 | `log` | `boolean` | `true` | Log each injection to the opencode log (`service=easy-continue`). |
 
-The toggle writes `enabled` into the canonical file next to the highest-precedence config that
-exists, creating the global one if there is none. Other keys are preserved. A `.jsonc` file is
-never rewritten (that would drop your comments) — the flag goes to a sibling `.json` instead.
+The toggle writes `enabled` into the file a write should target: the canonical name
+(`easycontinue.json`) in the directory of the highest-precedence config that exists, or the global
+directory when there is none. Other keys are preserved. An existing `.jsonc` is never rewritten —
+that would destroy your comments — so the flag goes to a sibling `.json` instead, which is why
+`.json` outranks `.jsonc` above.
+
+Use `/EditEasyContinueConfig` to open whichever file that is.
+
+### Choosing a `message`
+
+This is the setting most worth revisiting. A bare `"continue"` gets the job done, but the agent
+reads its own transcript: after a few of them it starts *expecting* to be continued and ends every
+turn early, which burns through `max_consecutive` fast and makes it look like the plugin stopped
+working. A short directive holds up much better over a long run:
+
+```json
+{ "message": "Continue. Do not stop until all open tasks are complete." }
+```
+
+For genuinely long unattended stretches, pair that with `"max_consecutive": 0` (unlimited) — the
+other guards still apply.
 
 ### About `cooldown_ms`
 
@@ -188,7 +218,8 @@ Because the two runtimes read different config files, the package is listed in b
 entrypoint from `exports`, which is why one package can supply both halves without them
 colliding.
 
-**`src/server.js`** subscribes to the `event` hook. On every `session.idle` it:
+**`src/server.js`** subscribes to the `event` hook, plus `chat.message` to watch your input. On
+every `session.idle` it:
 
 1. re-reads the config (so a toggle or a hand edit applies at once)
 2. skips subagent sessions when `skip_subagents` is set
@@ -210,10 +241,12 @@ Guards against runaway loops:
   message ends the current burst)
 - per-session state is dropped on `session.deleted` and swept after an hour of silence
 
-**`src/tui.tsx`** registers the `/easycontinue` command through
-`api.keymap.registerLayer` and renders the indicator into the `app_bottom` host slot. When you
-switch EasyContinue on while the current session is already idle, it kicks the session once
-using the same decision function, so the feature feels immediate.
+**`src/tui.tsx`** registers `/easycontinue` and `/EditEasyContinueConfig` through
+`api.keymap.registerLayer`, and renders the indicator into the `app_bottom` host slot. When you
+switch EasyContinue on while the current session is already idle, it kicks the session once using
+the same decision function, so the feature feels immediate. The config command is just a shortcut:
+it resolves the write-target file, seeds it with the resolved settings if missing, and hands it to
+your OS.
 
 **`src/shared.js`** holds the config reader/writer and the pure decision logic used by both
 halves, which is what keeps them in agreement without any IPC.
@@ -221,8 +254,8 @@ halves, which is what keeps them in agreement without any IPC.
 ## Development
 
 ```bash
-npm test          # 71 assertions: helpers, config precedence, the engine, module shapes
-npm run test:tui  # 36 assertions: drives the real TUI plugin against stubbed renderer modules
+npm test          # helpers, config precedence, the decision engine, the server hooks, module shapes
+npm run test:tui  # drives the real TUI plugin against stubbed renderer modules
 ```
 
 `npm run test:tui` transpiles `src/tui.tsx` with esbuild (fetched via `npx`, so it needs network

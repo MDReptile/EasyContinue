@@ -17,7 +17,14 @@ export const PLUGIN_ID = "easy-continue"
 export const CONFIG_BASENAME = "easycontinue"
 /** Pre-rename filename. Still read so existing settings carry over, never written. */
 export const LEGACY_CONFIG_BASENAME = "auto-continue"
-const CONFIG_EXTENSIONS = [".json", ".jsonc"]
+/**
+ * Extensions in ascending precedence, so a plain `.json` beats a sibling `.jsonc`.
+ *
+ * That ordering is load-bearing: the toggle writes a `.json` next to an existing `.jsonc` rather
+ * than rewriting it (which would destroy the user's comments), and it only wins if `.json` ranks
+ * higher. Get this backwards and toggling appears to do nothing whenever a `.jsonc` exists.
+ */
+const CONFIG_EXTENSIONS = [".jsonc", ".json"]
 
 export const DEFAULT_CONFIG = {
   /** Master switch. Toggled by the /easycontinue slash command. */

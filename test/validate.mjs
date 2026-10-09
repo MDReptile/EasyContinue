@@ -169,7 +169,7 @@ equal("configTargetFile follows the effective directory", configTargetFile(proje
 rmSync(projectConfigFile, { force: true })
 writeJson(projectConfigFile.replace(".json", ".jsonc"), {})
 equal(
-  "configFilesIn orders legacy .json < legacy .jsonc < new .json < new .jsonc",
+  "configFilesIn returns a found file regardless of extension",
   JSON.stringify(configFilesIn(join(projectDir, ".opencode")).map((file) => basename(file))),
   JSON.stringify(["easycontinue.jsonc"]),
 )
@@ -182,6 +182,31 @@ equal(
   JSON.stringify(configFilesIn(join(projectDir, ".opencode")).map((file) => basename(file))),
   JSON.stringify(["auto-continue.json", "easycontinue.json"]),
 )
+clearConfigs()
+
+group("shared: plain .json outranks a sibling .jsonc")
+// The toggle avoids rewriting a .jsonc (that would eat the user's comments) by writing a sibling
+// .json. If .jsonc ranked higher that sibling would be shadowed and toggling would appear to do
+// nothing - so this ordering is load-bearing, not cosmetic.
+clearConfigs()
+const projectJsonc = projectConfigFile.replace(".json", ".jsonc")
+writeJson(projectJsonc, { enabled: false, message: "from jsonc" })
+writeJson(projectConfigFile, { enabled: false, message: "from json" })
+loaded = loadConfig(projectDir)
+equal(".json wins over a sibling .jsonc", loaded.config.message, "from json")
+equal(
+  "configFilesIn lists .jsonc before .json",
+  JSON.stringify(configFilesIn(join(projectDir, ".opencode")).map((file) => basename(file))),
+  JSON.stringify(["easycontinue.jsonc", "easycontinue.json"]),
+)
+
+rmSync(projectConfigFile, { force: true })
+writeJson(projectJsonc, { enabled: false })
+const toggledJsonc = setEnabled(projectDir, true)
+equal("toggle writes the plain .json", toggledJsonc, projectConfigFile)
+equal("toggle overrides the .jsonc", loadConfig(projectDir).config.enabled, true)
+equal(".jsonc is left untouched", JSON.parse(readFileSync(projectJsonc, "utf8")).enabled, false)
+rmSync(projectJsonc, { force: true })
 clearConfigs()
 
 group("shared: transcript helpers")
