@@ -9,9 +9,11 @@
  *   3. the plugin module shape opencode's loader demands
  *      (see packages/opencode/src/plugin/shared.ts -> readV1Plugin / resolvePluginId)
  */
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { spawnSync } from "node:child_process"
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
+import { fileURLToPath } from "node:url"
 
 import {
   CONFIG_BASENAME,
@@ -578,6 +580,65 @@ check(
   "no slash command carries the old product name",
   !/slashName: "auto/i.test(tuiSource) && !/slashAliases: \["autocontinue"/i.test(tuiSource),
 )
+
+/* --------------------------------------------------------------- installer -- */
+
+group("installer: tolerates a UTF-8 BOM in opencode.json")
+{
+  // Windows editors commonly save opencode.json with a BOM. JSON.parse rejects it, which used
+  // to make the installer skip the server half entirely and leave auto-continue silently off.
+  const installerRoot = mkdtempSync(join(tmpdir(), "easy-continue-install-"))
+  const installerConfigHome = join(installerRoot, "config")
+  const installerConfigDir = join(installerConfigHome, "opencode")
+  mkdirSync(installerConfigDir, { recursive: true })
+
+  const installerConfigFile = join(installerConfigDir, "opencode.json")
+  const installerTuiFile = join(installerConfigDir, "tui.json")
+  writeFileSync(
+    installerConfigFile,
+    "\uFEFF" +
+      JSON.stringify(
+        { plugin: ["opencode-auto-continue"], model: "opencode/deepseek-v4.1-flash-free" },
+        null,
+        2,
+      ) +
+      "\n",
+    "utf8",
+  )
+
+  const installer = spawnSync(
+    process.execPath,
+    [fileURLToPath(new URL("../scripts/install.mjs", import.meta.url))],
+    { env: { ...process.env, XDG_CONFIG_HOME: installerConfigHome }, encoding: "utf8" },
+  )
+
+  equal("installer exits successfully", installer.status, 0)
+  const installed = JSON.parse(readFileSync(installerConfigFile, "utf8").replace(/^\uFEFF/, ""))
+  check(
+    "installer registers the server half",
+    installed.plugin.includes("./plugins/easy-continue"),
+    JSON.stringify(installed.plugin),
+  )
+  check(
+    "installer removes the legacy plugin",
+    !installed.plugin.includes("opencode-auto-continue"),
+    JSON.stringify(installed.plugin),
+  )
+  equal("installer preserves unrelated keys", installed.model, "opencode/deepseek-v4.1-flash-free")
+
+  const installedTui = JSON.parse(readFileSync(installerTuiFile, "utf8"))
+  check(
+    "installer registers the TUI half",
+    installedTui.plugin.includes("./plugins/easy-continue"),
+    JSON.stringify(installedTui.plugin),
+  )
+  check(
+    "installer copies the plugin package",
+    existsSync(join(installerConfigDir, "plugins", "easy-continue", "package.json")),
+  )
+
+  rmSync(installerRoot, { recursive: true, force: true })
+}
 
 /* ------------------------------------------------------------------ wrap up -- */
 

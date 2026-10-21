@@ -264,11 +264,17 @@ halves, which is what keeps them in agreement without any IPC.
 ```bash
 npm test          # helpers, config precedence, the decision engine, the server hooks, module shapes
 npm run test:tui  # drives the real TUI plugin against stubbed renderer modules
+npm run test:e2e  # installs into a throwaway profile and continues a real opencode session
 ```
 
 `npm run test:tui` transpiles `src/tui.tsx` with esbuild (fetched via `npx`, so it needs network
 access the first time) and executes it against stand-ins for `solid-js` and
 `@opentui/solid/jsx-runtime`.
+
+`npm run test:e2e` needs `opencode` on `PATH` and network access to the free model. It builds an
+isolated profile under `.test-profile/e2e`, runs the real installer, starts `opencode serve`, sends
+one prompt, and waits for the server half to inject a continuation. Override the defaults with
+`E2E_MODEL`, `E2E_PORT`, or `E2E_PROFILE`.
 
 ## Troubleshooting
 

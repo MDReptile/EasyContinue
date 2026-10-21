@@ -19,6 +19,73 @@ import { fileURLToPath } from "node:url"
 
 const dryRun = process.argv.includes("--dry-run")
 
+/**
+ * Strip a UTF-8 BOM. `JSON.parse` rejects it, and editors on Windows commonly add one,
+ * which used to make the installer give up on `opencode.json` and leave the server half
+ * unregistered.
+ */
+function stripBom(text) {
+  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text
+}
+
+/** Strip line and block comments without touching string literals. */
+function stripJsonComments(text) {
+  let out = ""
+  let inString = false
+  let inLine = false
+  let inBlock = false
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    const next = text[i + 1]
+    if (inLine) {
+      if (ch === "\n") {
+        inLine = false
+        out += ch
+      }
+      continue
+    }
+    if (inBlock) {
+      if (ch === "*" && next === "/") {
+        inBlock = false
+        i++
+      }
+      continue
+    }
+    if (inString) {
+      out += ch
+      if (ch === "\\") {
+        out += next ?? ""
+        i++
+        continue
+      }
+      if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      out += ch
+      continue
+    }
+    if (ch === "/" && next === "/") {
+      inLine = true
+      i++
+      continue
+    }
+    if (ch === "/" && next === "*") {
+      inBlock = true
+      i++
+      continue
+    }
+    out += ch
+  }
+  return out
+}
+
+/** Parse a JSON/JSONC config file, tolerating a BOM and comments. */
+function readJsonFile(file) {
+  return JSON.parse(stripJsonComments(stripBom(readFileSync(file, "utf8"))))
+}
+
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const xdg = process.env.XDG_CONFIG_HOME
 const configDir = join(xdg && xdg.trim() ? xdg : join(homedir(), ".config"), "opencode")
@@ -72,9 +139,12 @@ function isLegacyAutoContinue(entry) {
  */
 function patchPluginList(file, label, defaults = {}) {
   let config = {}
+  let bom = false
   if (existsSync(file)) {
     try {
-      config = JSON.parse(readFileSync(file, "utf8"))
+      const text = readFileSync(file, "utf8")
+      bom = text.charCodeAt(0) === 0xfeff
+      config = JSON.parse(stripJsonComments(stripBom(text)))
     } catch (error) {
       console.error(`Could not parse ${file}: ${error.message}`)
       console.error(`Add "${spec}" to its "plugin" array by hand.`)
@@ -100,7 +170,9 @@ function patchPluginList(file, label, defaults = {}) {
 
   if (!dryRun) {
     if (existsSync(file)) writeFileSync(`${file}.bak`, readFileSync(file, "utf8"))
-    writeFileSync(file, JSON.stringify({ ...defaults, ...config, plugin: next }, null, 2) + "\n", "utf8")
+    const body = JSON.stringify({ ...defaults, ...config, plugin: next }, null, 2) + "\n"
+    // Keep a BOM if the file had one, so editors that added it do not flip-flop.
+    writeFileSync(file, (bom ? "\uFEFF" : "") + body, "utf8")
   }
   if (!hasOurs) log(`${pad} added "${spec}"`)
   for (const entry of removed) {
@@ -120,7 +192,7 @@ function tuiDefaults() {
   const defaults = { $schema: "https://opencode.ai/tui.json" }
   if (!existsSync(configFile)) return defaults
   try {
-    const server = JSON.parse(readFileSync(configFile, "utf8"))
+    const server = readJsonFile(configFile)
     for (const key of ["theme", "keybinds", "tui"]) {
       if (server[key] !== undefined) defaults[key] = server[key]
     }
