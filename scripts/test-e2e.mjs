@@ -39,7 +39,7 @@ function writeJson(file, value) {
 }
 
 function stop(child) {
-  if (!child || child.exitCode !== null) return
+  if (!child) return
   try {
     child.kill()
   } catch {
@@ -47,10 +47,12 @@ function stop(child) {
   }
   if (process.platform === "win32") {
     spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" })
+    // `opencode serve` can outlive the cmd.exe shim, so make sure it is gone.
+    spawnSync("taskkill", ["/IM", "opencode.exe", "/F"], { stdio: "ignore" })
   }
 }
 
-async function waitForServer(timeoutMs = 60000) {
+async function waitForServer(timeoutMs = 180000) {
   const end = Date.now() + timeoutMs
   while (Date.now() < end) {
     try {
@@ -85,7 +87,7 @@ async function main() {
   })
   writeJson(join(configDir, "easycontinue.json"), {
     enabled: true,
-    message: "continue",
+    message: "just say ok",
     cooldown_ms: 0,
     backoff_multiplier: 1,
     max_consecutive: 2,
@@ -154,27 +156,35 @@ async function main() {
     }
     log("prompt sent")
 
-    const deadline = Date.now() + 120000
+    const wanted = "just say ok"
+    const deadline = Date.now() + 90000
     let messages = []
     while (Date.now() < deadline) {
       const response = await fetch(`${base}/session/${session.id}/message`)
       messages = await response.json()
-      const continues = messages.filter(
-        (item) => item.info?.role === "user" && textOf(item) === "continue",
-      )
-      if (continues.length >= 1) break
+      const continues = messages.filter((item) => item.info?.role === "user" && textOf(item) === wanted)
+      if (continues.length >= 2) break
       await new Promise((resolve) => setTimeout(resolve, 1000))
     }
 
-    const continues = messages.filter((item) => item.info?.role === "user" && textOf(item) === "continue")
-    if (continues.length >= 1) {
-      log(`PASS: plugin injected ${continues.length} continuation(s)`)
-    } else {
+    const continues = messages.filter((item) => item.info?.role === "user" && textOf(item) === wanted)
+    if (continues.length !== 2) {
       fail(
-        `no continuation injected; messages=${JSON.stringify(
+        `expected exactly 2 continuations, got ${continues.length}; messages=${JSON.stringify(
           messages.map((item) => ({ role: item.info?.role, text: textOf(item) })),
         )}`,
       )
+      return
+    }
+
+    // Give the plugin a chance to (incorrectly) send a third continuation.
+    await new Promise((resolve) => setTimeout(resolve, 10000))
+    const settled = await (await fetch(`${base}/session/${session.id}/message`)).json()
+    const settledContinues = settled.filter((item) => item.info?.role === "user" && textOf(item) === wanted)
+    if (settledContinues.length === 2) {
+      log("PASS: plugin stopped at max_consecutive=2 (no third continuation)")
+    } else {
+      fail(`expected 2 continuations after settling, got ${settledContinues.length}`)
     }
   } finally {
     stop(child)

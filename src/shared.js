@@ -274,6 +274,7 @@ export function findLastAssistant(messages) {
       id: info.id,
       agent: info.agent,
       model: providerID && modelID ? { providerID, modelID } : undefined,
+      error: info.error,
     }
   }
   return null
@@ -331,6 +332,12 @@ export function evaluateContinue(messages, config, options = {}) {
 
   const lastAssistant = findLastAssistant(messages)
   if (!lastAssistant?.id) return { ok: false, reason: "no-assistant-message" }
+
+  // The user pressed Escape (or otherwise aborted the turn). Do not immediately tell the
+  // agent to keep going - that would override the user's explicit interruption.
+  if (lastAssistant.error?.name === "MessageAbortedError") {
+    return { ok: false, reason: "aborted", messageID: lastAssistant.id }
+  }
 
   // The agent produced nothing new since our last injection - do not loop.
   if (options.lastAssistantMessageID && options.lastAssistantMessageID === lastAssistant.id) {

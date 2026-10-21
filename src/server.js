@@ -33,8 +33,16 @@ const OWN_MESSAGE_WINDOW_MS = 10 * 1000
 
 export const server = async (ctx) => {
   const directory = ctx.directory
-  /** @type {Map<string, {lastInjectedAt: number, lastConsecutive: number, lastAssistantMessageID: string|undefined, lastInjectedText: string|undefined, lastInjectedTextUntil: number, inFlight: boolean, timer: any, touchedAt: number}>} */
+  /** @type {Map<string, {lastInjectedAt: number, lastConsecutive: number, lastAssistantMessageID: string|undefined, lastInjectedText: string|undefined, lastInjectedTextUntil: number, inFlight: boolean, aborted: boolean, timer: any, touchedAt: number}>} */
   const states = new Map()
+
+  /**
+   * opencode v1 events carry `properties`; v2 events carry `data`. Reading both keeps the
+   * plugin working across the 1.x/2.x event shape change.
+   */
+  function eventData(event) {
+    return event?.properties ?? event?.data ?? {}
+  }
 
   async function writeLog(level, message, extra) {
     try {
@@ -54,6 +62,7 @@ export const server = async (ctx) => {
         lastInjectedText: undefined,
         lastInjectedTextUntil: 0,
         inFlight: false,
+        aborted: false,
         timer: undefined,
         touchedAt: Date.now(),
       }
@@ -197,6 +206,13 @@ export const server = async (ctx) => {
     state.touchedAt = Date.now()
     clearTimer(state)
 
+    // The user pressed Escape. Suppress the idle that follows the abort once; a real user
+    // message clears the flag, so the next genuine idle can continue normally.
+    if (state.aborted) {
+      state.aborted = false
+      return
+    }
+
     const { config } = loadConfig(directory)
     if (!config.enabled) return
 
@@ -246,6 +262,7 @@ export const server = async (ctx) => {
       state.lastConsecutive = 0
       state.lastInjectedText = undefined
       state.lastInjectedTextUntil = 0
+      state.aborted = false
       state.touchedAt = Date.now()
     } catch {
       // A hook must never throw back into opencode.
@@ -256,20 +273,31 @@ export const server = async (ctx) => {
     if (!event || typeof event !== "object") return
 
     if (event.type === "session.deleted") {
-      const sessionID = event.properties?.info?.id
+      const data = eventData(event)
+      const sessionID = data.info?.id ?? data.sessionID
       if (typeof sessionID === "string") dropSession(sessionID)
       return
     }
 
     if (event.type === "session.error") {
-      const sessionID = event.properties?.sessionID
-      if (typeof sessionID === "string") clearTimer(stateFor(sessionID))
+      const data = eventData(event)
+      const sessionID = data.sessionID
+      if (typeof sessionID === "string") {
+        const state = stateFor(sessionID)
+        clearTimer(state)
+        // Escape aborts the running turn. Remember it so the idle that follows does not
+        // immediately inject a "continue" and override the user's interruption.
+        if (data.error?.name === "MessageAbortedError") {
+          state.aborted = true
+          state.touchedAt = Date.now()
+        }
+      }
       return
     }
 
     if (event.type !== "session.idle") return
 
-    const sessionID = event.properties?.sessionID
+    const sessionID = eventData(event).sessionID
     if (typeof sessionID !== "string" || !sessionID) return
 
     sweep()

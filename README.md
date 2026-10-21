@@ -242,12 +242,16 @@ Guards against runaway loops:
 - the transcript tail is scanned for consecutive `continue` messages; `max_consecutive` caps them
   and any real user message resets the count
 - the same assistant turn is never continued twice
+- **pressing Escape aborts the turn** — the assistant message carries a `MessageAbortedError`, and
+  the plugin refuses to continue it, so an explicit interruption is never overridden by a
+  `continue`
 - the cooldown (optionally backed off) is enforced, with a deferred re-check rather than a blind
   sleep
 - a message from **you** cancels any deferred continuation and restarts the cooldown, so a
   `continue` never lands alongside something you just sent (it also resets the backoff, since your
   message ends the current burst)
 - per-session state is dropped on `session.deleted` and swept after an hour of silence
+- both opencode event shapes are understood: v1 events carry `properties`, v2 events carry `data`
 
 **`src/tui.tsx`** registers `/easycontinue` and `/editeasycontinueconfig` through
 `api.keymap.registerLayer`, and renders the indicator into the `app_bottom` host slot. When you
@@ -258,6 +262,13 @@ your OS.
 
 **`src/shared.js`** holds the config reader/writer and the pure decision logic used by both
 halves, which is what keeps them in agreement without any IPC.
+
+### Prompt caching
+
+EasyContinue never touches the system prompt or the start of the transcript. It only appends a
+user message when a session goes idle, so updating the plugin does not invalidate the provider's
+prompt cache. If a cache miss happens after an opencode upgrade, it comes from opencode's own
+system prompt or version change, not from this plugin.
 
 ## Development
 

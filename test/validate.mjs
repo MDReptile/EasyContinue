@@ -482,6 +482,102 @@ writeJson(globalConfigFile, { enabled: true, log: false })
   await hooks.dispose()
 }
 
+group("server: Escape/abort does not continue")
+const abortedAssistant = {
+  info: {
+    id: "a1",
+    role: "assistant",
+    agent: "build",
+    error: { name: "MessageAbortedError", data: { message: "aborted" } },
+  },
+  parts: [],
+}
+
+equal(
+  "evaluateContinue refuses an aborted assistant turn",
+  evaluateContinue([user("u1", "do the thing"), abortedAssistant], base).reason,
+  "aborted",
+)
+
+clearConfigs()
+writeJson(globalConfigFile, { enabled: true, log: false })
+{
+  const { ctx, sent } = makeCtx({ messages: [user("u1", "do the thing"), abortedAssistant] })
+  const hooks = await serverPlugin.server(ctx)
+  await idle(hooks)
+  equal("does not continue an aborted turn", sent.length, 0)
+  await hooks.dispose()
+}
+
+clearConfigs()
+writeJson(globalConfigFile, { enabled: true, log: false, cooldown_ms: 0 })
+{
+  const { ctx, sent } = makeCtx({ messages: turn1 })
+  const hooks = await serverPlugin.server(ctx)
+  await hooks.event({
+    event: {
+      type: "session.error",
+      properties: {
+        sessionID: "ses_1",
+        error: { name: "MessageAbortedError", data: { message: "aborted" } },
+      },
+    },
+  })
+  await idle(hooks)
+  equal("session.error abort suppresses the next idle", sent.length, 0)
+
+  // A real user message clears the guard, so the next idle can continue normally.
+  await say(hooks, "try again")
+  await idle(hooks)
+  equal("a real user message clears the abort guard", sent.length, 1)
+  await hooks.dispose()
+}
+
+group("server: max_consecutive stops the loop")
+clearConfigs()
+writeJson(globalConfigFile, {
+  enabled: true,
+  log: false,
+  max_consecutive: 2,
+  message: "just say ok",
+  cooldown_ms: 0,
+})
+{
+  const { ctx, sent, state } = makeCtx({ messages: turn1 })
+  const hooks = await serverPlugin.server(ctx)
+
+  await idle(hooks)
+  equal("first continuation", sent.length, 1)
+  equal("first message text", sent[0]?.body?.parts?.[0]?.text, "just say ok")
+
+  state.messages = [user("u1", "do the thing"), assistant("a1"), user("u2", "just say ok"), assistant("a2")]
+  await idle(hooks)
+  equal("second continuation", sent.length, 2)
+
+  state.messages = [
+    user("u1", "do the thing"),
+    assistant("a1"),
+    user("u2", "just say ok"),
+    assistant("a2"),
+    user("u3", "just say ok"),
+    assistant("a3"),
+  ]
+  await idle(hooks)
+  equal("no third continuation", sent.length, 2)
+  await hooks.dispose()
+}
+
+group("server: v2 event shape")
+clearConfigs()
+writeJson(globalConfigFile, { enabled: true, log: false })
+{
+  const { ctx, sent } = makeCtx({ messages: turn1 })
+  const hooks = await serverPlugin.server(ctx)
+  await hooks.event({ event: { type: "session.idle", data: { sessionID: "ses_1" } } })
+  equal("handles the v2 event shape", sent.length, 1)
+  await hooks.dispose()
+}
+
 group("server: user input cancels a deferred continuation")
 
 const afterTurn = [user("u1", "go"), assistant("a1"), user("u2", "continue"), assistant("a2")]
