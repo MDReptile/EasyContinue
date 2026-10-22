@@ -1,21 +1,67 @@
 # EasyContinue
 
-An [opencode](https://opencode.ai) plugin that automatically sends a continuation prompt when
-an agent session goes idle, so long multi-step tasks keep moving without you retyping
-`continue`.
+An [opencode](https://opencode.ai) plugin that automatically sends a continuation prompt when an
+agent session goes idle, so long multi-step tasks keep moving without you retyping `continue`.
 
 It is a rewrite of [`hjzccc/opencode-auto-continue`](https://github.com/hjzccc/opencode-auto-continue)
-with two things the original lacks:
+with a slash command, a live status line, transcript-derived counters, optional exponential
+backoff, subagent skipping, and an abort guard.
 
-| | original | EasyContinue |
-|---|---|---|
-| Enable / disable | edit a JSON file, restart opencode | **`/easycontinue` slash command**, applied immediately |
-| Visibility | none | **live status line** at the bottom of the TUI |
-| Reaching the config | find the file yourself | **`/editeasycontinueconfig`** opens it in your editor |
-| Counter | in-memory | derived from the transcript, so it survives restarts |
-| Cooldown | fixed | optional exponential backoff |
-| Subagent sessions | continued | skipped by default |
-| Immediate effect | no | turning it on continues an already-idle session |
+## Features
+
+### Continuation engine
+
+- Sends a configurable message on `session.idle`.
+- Uses the agent and model of the last assistant turn, so context continuity is preserved.
+- Prefers `promptAsync` when the runtime exposes it, falling back to `prompt`.
+- Re-reads the config on every idle, so a toggle or a hand edit applies immediately.
+- Understands both opencode event shapes: v1 events carry `properties`, v2 events carry `data`.
+
+### Safety guards
+
+- `max_consecutive` caps a burst of continuations; `0` means unlimited.
+- The same assistant turn is never continued twice.
+- **Escape/abort is respected.** A turn aborted with `MessageAbortedError` is never continued, so
+  an explicit interruption is not overridden by a `continue`.
+- A real message from you cancels any deferred continuation and resets the cooldown and backoff.
+- The plugin's own injected message is recognised and does not reset its own cooldown.
+- Subagent/child sessions are skipped by default.
+- Optional agent allow-list.
+- Never injects into a `busy` or `retry` session.
+- Per-session state is dropped on `session.deleted` and swept after an hour of silence.
+
+### TUI
+
+- `/easycontinue` (aliases `/ec`, `/auto-continue`, `/autocontinue`, `/ac`) toggles it.
+- `/editeasycontinueconfig` (alias `/ecconfig`) opens the config file in your OS editor.
+- A live status line in opencode's `app_bottom` slot shows the state, the message, the remaining
+  budget, and the cooldown.
+- Turning it on while the current session is already idle kicks the session once immediately.
+
+### Configuration
+
+- Global and project config files, merged with the project file winning.
+- `.json` beats a sibling `.jsonc`; the legacy `auto-continue.*` name is still read.
+- Every value is validated and clamped, so a typo degrades to the default.
+- The toggle writes only `enabled`, preserving every other key.
+- A `.jsonc` is never rewritten (that would destroy comments); the toggle writes a sibling `.json`.
+
+### Installer
+
+- Copies the plugin to `<config>/plugins/easy-continue`.
+- Registers it in **both** `opencode.json` (server half) and `tui.json` (TUI half).
+- Removes the legacy `opencode-auto-continue` plugin unless `--keep-legacy` is passed.
+- Migrates `auto-continue.json` to `easycontinue.json`.
+- Tolerates a UTF-8 BOM and JSONC comments in `opencode.json`.
+- Writes `.bak` backups before touching either config file.
+- Supports `--dry-run`.
+
+### Prompt caching
+
+EasyContinue never touches the system prompt or the start of the transcript. It only appends a
+user message when a session goes idle, so updating the plugin does not invalidate the provider's
+prompt cache. If a cache miss happens after an opencode upgrade, it comes from opencode's own
+system prompt or version change, not from this plugin.
 
 ## Install
 
@@ -24,8 +70,9 @@ npm run install:local
 ```
 
 That copies the plugin to `<config>/plugins/easy-continue` (i.e.
-`~/.config/opencode/plugins/easy-continue` on Linux/macOS, `C:\Users\<you>\.config\opencode\plugins\easy-continue`
-on Windows) and registers it in **two** config files:
+`~/.config/opencode/plugins/easy-continue` on Linux/macOS,
+`C:\Users\<you>\.config\opencode\plugins\easy-continue` on Windows) and registers it in **two**
+config files:
 
 ```jsonc
 // <config>/opencode.json   -> the server half (the continuation engine)
@@ -46,8 +93,8 @@ plugin only in `opencode.json` loads the engine but silently omits the command a
 
 ### The original plugin is removed for you
 
-`opencode-auto-continue` injects the same message on the same `session.idle` event, so leaving
-it enabled would double every continuation. The installer detects it in your `plugin` array and
+`opencode-auto-continue` injects the same message on the same `session.idle` event, so leaving it
+enabled would double every continuation. The installer detects it in your `plugin` array and
 removes it:
 
 ```
@@ -95,7 +142,8 @@ Both commands appear in the command palette under **EasyContinue**.
 Type `/easycontinue` (or just `/ec`). A toast confirms the new state.
 
 The switch is written straight to the config file, so it survives restarts and is picked up by
-the running server immediately.
+the running server immediately. If the current session is already idle, turning it on continues
+that session once right away.
 
 ### Edit the config
 
@@ -151,7 +199,7 @@ and clamped on load, so a typo degrades to the default rather than breaking the 
 
 ```json
 {
-  "enabled": true,
+  "enabled": false,
   "message": "continue",
   "cooldown_ms": 10000,
   "backoff_multiplier": 1,
@@ -282,10 +330,14 @@ npm run test:e2e  # installs into a throwaway profile and continues a real openc
 access the first time) and executes it against stand-ins for `solid-js` and
 `@opentui/solid/jsx-runtime`.
 
-`npm run test:e2e` needs `opencode` on `PATH` and network access to the free model. It builds an
+`npm run test:e2e` needs `opencode` on `PATH` and network access to a free model. It builds an
 isolated profile under `.test-profile/e2e`, runs the real installer, starts `opencode serve`, sends
-one prompt, and waits for the server half to inject a continuation. Override the defaults with
-`E2E_MODEL`, `E2E_PORT`, or `E2E_PROFILE`.
+one prompt, and verifies that the server half injects exactly two continuations (the configured
+`max_consecutive`) and then stops. The default model is `opencode/deepseek-v4.1-flash-free`;
+override it with `E2E_MODEL`, `E2E_PORT`, or `E2E_PROFILE`.
+
+The unit suite covers the abort guard, the `max_consecutive` cap, the v1/v2 event shapes, the
+installer's BOM handling, and the TUI command/indicator registration.
 
 ## Troubleshooting
 
@@ -318,6 +370,15 @@ the indicator.
 **It stops too early.** `max_consecutive` is counted from the transcript. If your agent ends
 turns by writing `continue` itself, or you keep typing it by hand, the count looks higher than
 it is — change `message` to something distinctive like `"keep going"`.
+
+**It continued after I pressed Escape.** This should not happen: the plugin checks the last
+assistant message for `MessageAbortedError` and also suppresses the idle that follows a
+`session.error` abort. If you see it, check that the server half is actually loaded
+(`server ready` in the log) and that you are on a build that includes the abort guard.
+
+**The installer says it cannot parse `opencode.json`.** Older builds used `JSON.parse` directly
+and failed on a UTF-8 BOM or JSONC comments. The current installer strips both before parsing and
+preserves the BOM on write. Re-run `npm run install:local`.
 
 **Two plugins are fighting.** If you installed with `--keep-legacy`, both plugins are still active.
 Re-run `npm run install:local` without the flag to remove the old one.
