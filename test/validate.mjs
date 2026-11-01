@@ -163,6 +163,16 @@ equal("seeded file inherits the legacy message", seeded.message, "old name")
 equal("seeded file is complete", Object.keys(seeded).length, Object.keys(DEFAULT_CONFIG).length)
 equal("ensureConfigFile is idempotent", ensureConfigFile(projectDir), ensured)
 
+// The toggle writes only `enabled`, so opening the config right after a toggle used to show a
+// one-key file. ensureConfigFile must fill in the rest without losing the existing value.
+clearConfigs()
+writeJson(globalConfigFile, { enabled: true })
+ensureConfigFile(projectDir)
+const expanded = JSON.parse(readFileSync(globalConfigFile, "utf8"))
+equal("ensureConfigFile expands a toggle-only file", Object.keys(expanded).length, Object.keys(DEFAULT_CONFIG).length)
+equal("ensureConfigFile keeps the existing value", expanded.enabled, true)
+equal("ensureConfigFile fills in the message", expanded.message, DEFAULT_CONFIG.message)
+
 clearConfigs()
 group("shared: config path helpers")
 equal("configTargetFile defaults to the global dir", configTargetFile(projectDir), globalConfigFile)

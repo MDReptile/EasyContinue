@@ -237,17 +237,19 @@ export function setEnabled(projectDir, enabled) {
 }
 
 /**
- * Create the target config file if it does not exist yet, seeded with the fully resolved
- * settings, and return its path. Used by the "edit config" command so there is always a
- * complete file to open.
+ * Make sure the target config file exists and contains every setting, then return its path.
+ * Used by the "edit config" command so there is always a complete file to open.
+ *
+ * The file is merged rather than only created when missing: the toggle writes just `enabled`, so
+ * opening the config right after a toggle used to show a one-key file with no way to change the
+ * message, cooldown, limit, and so on. Existing values win, so hand edits are never lost.
  */
 export function ensureConfigFile(projectDir) {
   const target = configTargetFile(projectDir)
-  if (!existsSync(target)) {
-    const { config } = loadConfig(projectDir)
-    mkdirSync(dirname(target), { recursive: true })
-    writeFileSync(target, JSON.stringify(config, null, 2) + "\n", "utf8")
-  }
+  const { config } = loadConfig(projectDir)
+  const existing = existsSync(target) ? readConfigFile(target) : {}
+  mkdirSync(dirname(target), { recursive: true })
+  writeFileSync(target, JSON.stringify({ ...config, ...existing }, null, 2) + "\n", "utf8")
   return target
 }
 
