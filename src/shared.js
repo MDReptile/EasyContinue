@@ -289,17 +289,31 @@ export function findLastUserAgent(messages) {
   return null
 }
 
+/** Newest message id in the transcript, or undefined when there is none. */
+export function newestMessageID(messages) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const id = messages[i]?.info?.id
+    if (typeof id === "string" && id) return id
+  }
+  return undefined
+}
+
 /**
  * How many auto-continues are pending at the tail of the conversation.
  *
- * Derived from the transcript (not from memory) so the count survives restarts and stays
- * identical in the server and TUI processes. A real user message resets it to 0.
+ * Derived from the transcript (not from memory) so the server and TUI always agree. A real user
+ * message resets it to 0.
+ *
+ * `baselineMessageID` marks where a fresh burst starts: anything at or before that message is
+ * ignored. The server and TUI set it when the plugin starts (so restarting opencode resets the
+ * count) and when the plugin is switched back on (so re-enabling resets it too).
  */
-export function countTrailingContinues(messages, continueText) {
+export function countTrailingContinues(messages, continueText, baselineMessageID) {
   const wanted = continueText.trim().toLowerCase()
   let count = 0
   for (let i = messages.length - 1; i >= 0; i--) {
     const info = messages[i]?.info
+    if (baselineMessageID && info?.id === baselineMessageID) break
     if (info?.role !== "user") continue
     if (messageText(messages[i]).toLowerCase() !== wanted) break
     count++
@@ -344,7 +358,7 @@ export function evaluateContinue(messages, config, options = {}) {
     return { ok: false, reason: "already-continued", messageID: lastAssistant.id }
   }
 
-  const consecutive = countTrailingContinues(messages, config.message)
+  const consecutive = countTrailingContinues(messages, config.message, options.baselineMessageID)
   if (config.max_consecutive > 0 && consecutive >= config.max_consecutive) {
     return { ok: false, reason: "max-consecutive", consecutive, messageID: lastAssistant.id }
   }

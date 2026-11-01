@@ -17,6 +17,7 @@ import {
   isIdleStatus,
   loadConfig,
   messageText,
+  newestMessageID,
   unwrap,
 } from "./shared.js"
 
@@ -33,7 +34,7 @@ const OWN_MESSAGE_WINDOW_MS = 10 * 1000
 
 export const server = async (ctx) => {
   const directory = ctx.directory
-  /** @type {Map<string, {lastInjectedAt: number, lastConsecutive: number, lastAssistantMessageID: string|undefined, lastInjectedText: string|undefined, lastInjectedTextUntil: number, inFlight: boolean, aborted: boolean, timer: any, touchedAt: number}>} */
+  /** @type {Map<string, {lastInjectedAt: number, lastConsecutive: number, lastAssistantMessageID: string|undefined, lastInjectedText: string|undefined, lastInjectedTextUntil: number, inFlight: boolean, aborted: boolean, timer: any, touchedAt: number, baselineMessageID: string|undefined, initialized: boolean, lastEnabled: boolean|undefined, resetPending: boolean}>} */
   const states = new Map()
 
   /**
@@ -65,6 +66,12 @@ export const server = async (ctx) => {
         aborted: false,
         timer: undefined,
         touchedAt: Date.now(),
+        // Where the current burst starts. Set on first sight (so a restart resets the count)
+        // and on a disabled -> enabled transition (so re-enabling resets it too).
+        baselineMessageID: undefined,
+        initialized: false,
+        lastEnabled: undefined,
+        resetPending: false,
       }
       states.set(sessionID, state)
     }
@@ -157,8 +164,18 @@ export const server = async (ctx) => {
     const messages = await fetchMessages(sessionID)
     if (!messages) return false
 
+    // A fresh server process (restart) or a disabled -> enabled transition starts a new burst:
+    // continuations already in the transcript must not count against max_consecutive.
+    if (!state.initialized || state.resetPending) {
+      state.baselineMessageID = newestMessageID(messages)
+      state.initialized = true
+      state.resetPending = false
+      state.lastConsecutive = 0
+    }
+
     const decision = evaluateContinue(messages, config, {
       lastAssistantMessageID: state.lastAssistantMessageID,
+      baselineMessageID: state.baselineMessageID,
     })
     if (!decision.ok) {
       if (config.log && decision.reason === "max-consecutive") {
@@ -214,7 +231,17 @@ export const server = async (ctx) => {
     }
 
     const { config } = loadConfig(directory)
+    const wasEnabled = state.lastEnabled
+    state.lastEnabled = config.enabled
+
     if (!config.enabled) return
+
+    // Switching the plugin back on starts a new burst: forget the previous burst's backoff so the
+    // first continuation is not delayed by a cooldown that grew before it was disabled.
+    if (wasEnabled === false) {
+      state.resetPending = true
+      state.lastConsecutive = 0
+    }
 
     // Backoff is based on how many continuations the previous burst already used.
     const cooldown = effectiveCooldown(config, state.lastConsecutive)

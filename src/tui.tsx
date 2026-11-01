@@ -21,6 +21,7 @@ import {
   evaluateContinue,
   isIdleStatus,
   loadConfig,
+  newestMessageID,
   setEnabled,
   unwrap,
 } from "./shared.js"
@@ -41,6 +42,12 @@ export const tui = async (api) => {
   const projectDir = () => api.state.path?.directory || api.state.path?.worktree || process.cwd()
 
   const [config, setConfig] = createSignal(loadConfig(projectDir()).config)
+
+  /**
+   * Where each session's current burst starts. Set on first sight (so restarting opencode resets
+   * the budget) and cleared when the plugin is switched back on (so re-enabling resets it too).
+   */
+  const baselines = new Map()
 
   function refresh() {
     setConfig(loadConfig(projectDir()).config)
@@ -68,7 +75,10 @@ export const tui = async (api) => {
     try {
       const messages = api.state.session?.messages?.(sessionID) ?? []
       const withParts = messages.map((info) => ({ info, parts: api.state.part?.(info.id) ?? [] }))
-      return countTrailingContinues(withParts, config().message)
+      if (!baselines.has(sessionID) && withParts.length) {
+        baselines.set(sessionID, newestMessageID(withParts))
+      }
+      return countTrailingContinues(withParts, config().message, baselines.get(sessionID))
     } catch {
       return undefined
     }
@@ -120,7 +130,13 @@ export const tui = async (api) => {
       const status = unwrap(await api.client.session.status({ query: { directory } })) ?? {}
       if (!isIdleStatus(status, sessionID)) return
 
-      const decision = evaluateContinue(messages, config())
+      if (!baselines.has(sessionID)) {
+        baselines.set(sessionID, newestMessageID(messages))
+      }
+
+      const decision = evaluateContinue(messages, config(), {
+        baselineMessageID: baselines.get(sessionID),
+      })
       if (!decision.ok) return
 
       await api.client.session.prompt({
@@ -161,7 +177,12 @@ export const tui = async (api) => {
       duration: 4000,
     })
 
-    if (next) await kickCurrentSession()
+    if (next) {
+      // A fresh enable starts a new burst, so the transcript's existing continuations no longer
+      // count against max_consecutive.
+      baselines.clear()
+      await kickCurrentSession()
+    }
   }
 
   /* ---------------------------------------------------------- edit config -- */

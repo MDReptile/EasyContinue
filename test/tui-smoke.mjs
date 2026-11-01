@@ -266,8 +266,39 @@ console.log("\ntui: indicator contents")
 
   check("the message is truncated to fit", line.includes("Continue. Do n…"), line)
   check("the rest of the message is not shown", !line.includes("all open tasks"), line)
-  check("the remaining budget is shown", line.includes("4/5 left"), line)
+  // A restart starts a new burst, so the continuation already in the transcript is ignored.
+  check("a restart resets the budget", line.includes("5/5 left"), line)
   check("the cooldown is still shown", line.includes("10s"), line)
+}
+
+console.log("\ntui: indicator counts continuations after the restart baseline")
+{
+  const message = "Continue. Do not stop until all open tasks are complete."
+  setConfig({ enabled: true, max_consecutive: 5, message })
+  const transcript = [
+    { id: "u1", role: "user" },
+    { id: "a1", role: "assistant" },
+    { id: "u2", role: "user" },
+    { id: "a2", role: "assistant" },
+  ]
+  const parts = {
+    u1: [{ type: "text", text: "please start" }],
+    a1: [{ type: "text", text: "working" }],
+    u2: [{ type: "text", text: message }],
+    a2: [{ type: "text", text: "still working" }],
+  }
+  const { api, captured } = makeApi({ transcript, parts })
+  await plugin.tui(api)
+  const slotPlugin = captured.slots[0]
+
+  const first = textOf(slotPlugin.slots.app_bottom())
+  check("the restart baseline ignores the old continuation", first.includes("5/5 left"), first)
+
+  transcript.push({ id: "u3", role: "user" }, { id: "a3", role: "assistant" })
+  parts.u3 = [{ type: "text", text: message }]
+  parts.a3 = [{ type: "text", text: "still working" }]
+  const second = textOf(slotPlugin.slots.app_bottom())
+  check("a continuation after the baseline counts", second.includes("4/5 left"), second)
 }
 
 console.log("\ntui: indicator falls back to the cap with no current session")
@@ -304,6 +335,16 @@ console.log("\ntui: kick is skipped when it should not fire")
   equal("no kick while the session is busy", busy.captured.prompts.length, 0)
   equal("but the toggle still persisted", readEnabled(), true)
 
+  setConfig({ enabled: false })
+  const home = makeApi({ messages: turn, route: { name: "home" } })
+  await plugin.tui(home.api)
+  home.captured.commands.length && toggleCommand(home.captured).run()
+  await settle()
+  equal("no kick from the home screen", home.captured.prompts.length, 0)
+}
+
+console.log("\ntui: re-enabling resets the burst counter")
+{
   setConfig({ enabled: false, max_consecutive: 1 })
   const exhausted = makeApi({
     messages: [
@@ -314,14 +355,7 @@ console.log("\ntui: kick is skipped when it should not fire")
   await plugin.tui(exhausted.api)
   exhausted.captured.commands.length && toggleCommand(exhausted.captured).run()
   await settle()
-  equal("no kick past max_consecutive", exhausted.captured.prompts.length, 0)
-
-  setConfig({ enabled: false })
-  const home = makeApi({ messages: turn, route: { name: "home" } })
-  await plugin.tui(home.api)
-  home.captured.commands.length && toggleCommand(home.captured).run()
-  await settle()
-  equal("no kick from the home screen", home.captured.prompts.length, 0)
+  equal("re-enabling kicks past the old max_consecutive", exhausted.captured.prompts.length, 1)
 }
 
 console.log("\ntui: external edits are picked up on session.idle")

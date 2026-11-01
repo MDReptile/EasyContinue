@@ -24,6 +24,8 @@ backoff, subagent skipping, and an abort guard.
 - **Escape/abort is respected.** A turn aborted with `MessageAbortedError` is never continued, so
   an explicit interruption is not overridden by a `continue`.
 - A real message from you cancels any deferred continuation and resets the cooldown and backoff.
+- Restarting opencode or switching EasyContinue back on starts a new burst, so `max_consecutive`
+  no longer counts continuations from before the restart or the re-enable.
 - The plugin's own injected message is recognised and does not reset its own cooldown.
 - Subagent/child sessions are skipped by default.
 - Optional agent allow-list.
@@ -143,7 +145,8 @@ Type `/easycontinue` (or just `/ec`). A toast confirms the new state.
 
 The switch is written straight to the config file, so it survives restarts and is picked up by
 the running server immediately. If the current session is already idle, turning it on continues
-that session once right away.
+that session once right away. Turning it on also starts a new burst, so a session that already hit
+`max_consecutive` gets a fresh budget.
 
 ### Edit the config
 
@@ -288,7 +291,8 @@ every `session.idle` it:
 Guards against runaway loops:
 
 - the transcript tail is scanned for consecutive `continue` messages; `max_consecutive` caps them
-  and any real user message resets the count
+  and any real user message resets the count. Restarting opencode or switching the plugin back on
+  also resets the count, so a fresh burst starts with a full budget
 - the same assistant turn is never continued twice
 - **pressing Escape aborts the turn** — the assistant message carries a `MessageAbortedError`, and
   the plugin refuses to continue it, so an explicit interruption is never overridden by a
@@ -369,7 +373,8 @@ the indicator.
 
 **It stops too early.** `max_consecutive` is counted from the transcript. If your agent ends
 turns by writing `continue` itself, or you keep typing it by hand, the count looks higher than
-it is — change `message` to something distinctive like `"keep going"`.
+it is — change `message` to something distinctive like `"keep going"`. Restarting opencode or
+toggling EasyContinue off and on starts a new burst with a full budget.
 
 **It continued after I pressed Escape.** This should not happen: the plugin checks the last
 assistant message for `MessageAbortedError` and also suppresses the idle that follows a

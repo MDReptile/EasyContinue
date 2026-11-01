@@ -29,6 +29,7 @@ import {
   isIdleStatus,
   isLegacyConfigPath,
   loadConfig,
+  newestMessageID,
   normalizeConfig,
   setEnabled,
   stripJsonComments,
@@ -231,6 +232,33 @@ equal(
   0,
 )
 equal("count is case/space insensitive", countTrailingContinues([user("u1", " Continue "), assistant("a1")], "continue"), 1)
+equal(
+  "a baseline ignores continuations at or before it",
+  countTrailingContinues(
+    [user("u1", "continue"), assistant("a1"), user("u2", "continue"), assistant("a2")],
+    "continue",
+    "a2",
+  ),
+  0,
+)
+equal(
+  "continuations after the baseline still count",
+  countTrailingContinues(
+    [
+      user("u1", "continue"),
+      assistant("a1"),
+      user("u2", "continue"),
+      assistant("a2"),
+      user("u3", "continue"),
+      assistant("a3"),
+    ],
+    "continue",
+    "a2",
+  ),
+  1,
+)
+equal("newestMessageID returns the tail id", newestMessageID([user("u1", "hi"), assistant("a1")]), "a1")
+equal("newestMessageID is undefined for an empty transcript", newestMessageID([]), undefined)
 
 equal("missing status means idle", isIdleStatus({}, "ses_1"), true)
 equal("explicit idle means idle", isIdleStatus({ ses_1: { type: "idle" } }, "ses_1"), true)
@@ -258,6 +286,15 @@ equal(
 equal(
   "resets after a real user message",
   evaluateContinue([user("u1", "continue"), assistant("a1"), user("u2", "real request"), assistant("a2")], base).ok,
+  true,
+)
+equal(
+  "a baseline resets the burst counter",
+  evaluateContinue(
+    [user("u1", "continue"), assistant("a1"), user("u2", "continue"), assistant("a2")],
+    base,
+    { baselineMessageID: "a2" },
+  ).ok,
   true,
 )
 equal(
@@ -404,11 +441,16 @@ writeJson(globalConfigFile, { enabled: true, log: false, cooldown_ms: 60000 })
 clearConfigs()
 writeJson(globalConfigFile, { enabled: true, log: false, max_consecutive: 1 })
 {
-  const messages = [user("u1", "continue"), assistant("a1")]
-  const { ctx, sent } = makeCtx({ messages })
+  const messages = [user("u1", "do the thing"), assistant("a1")]
+  const { ctx, sent, state } = makeCtx({ messages })
   const hooks = await serverPlugin.server(ctx)
   await idle(hooks)
-  equal("respects max_consecutive", sent.length, 0)
+  equal("first continuation", sent.length, 1)
+
+  // The transcript now holds one continuation; max_consecutive is 1, so the next idle stops.
+  state.messages = [user("u1", "do the thing"), assistant("a1"), user("u2", "continue"), assistant("a2")]
+  await idle(hooks)
+  equal("respects max_consecutive", sent.length, 1)
   await hooks.dispose()
 }
 
@@ -564,6 +606,69 @@ writeJson(globalConfigFile, {
   ]
   await idle(hooks)
   equal("no third continuation", sent.length, 2)
+  await hooks.dispose()
+}
+
+group("server: a restart resets the burst counter")
+clearConfigs()
+writeJson(globalConfigFile, {
+  enabled: true,
+  log: false,
+  max_consecutive: 2,
+  message: "just say ok",
+  cooldown_ms: 0,
+})
+{
+  // The transcript already holds max_consecutive continuations from before the restart. A fresh
+  // server process must treat them as the previous burst and allow a new one.
+  const messages = [
+    user("u1", "do the thing"),
+    assistant("a1"),
+    user("u2", "just say ok"),
+    assistant("a2"),
+    user("u3", "just say ok"),
+    assistant("a3"),
+  ]
+  const { ctx, sent } = makeCtx({ messages })
+  const hooks = await serverPlugin.server(ctx)
+  await idle(hooks)
+  equal("a fresh server process continues again", sent.length, 1)
+  await hooks.dispose()
+}
+
+group("server: re-enabling resets the burst counter")
+clearConfigs()
+writeJson(globalConfigFile, {
+  enabled: false,
+  log: false,
+  max_consecutive: 2,
+  message: "just say ok",
+  cooldown_ms: 0,
+})
+{
+  const messages = [
+    user("u1", "do the thing"),
+    assistant("a1"),
+    user("u2", "just say ok"),
+    assistant("a2"),
+    user("u3", "just say ok"),
+    assistant("a3"),
+  ]
+  const { ctx, sent } = makeCtx({ messages })
+  const hooks = await serverPlugin.server(ctx)
+
+  await idle(hooks)
+  equal("does nothing while disabled", sent.length, 0)
+
+  writeJson(globalConfigFile, {
+    enabled: true,
+    log: false,
+    max_consecutive: 2,
+    message: "just say ok",
+    cooldown_ms: 0,
+  })
+  await idle(hooks)
+  equal("re-enabling continues again", sent.length, 1)
   await hooks.dispose()
 }
 
