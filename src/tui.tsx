@@ -124,7 +124,7 @@ export const tui = async (api) => {
 
     try {
       const directory = projectDir()
-      const messages = unwrap(await api.client.session.messages({ path: { sessionID }, query: { directory } }))
+      const messages = unwrap(await api.client.session.messages({ path: { id: sessionID }, query: { directory } }))
       if (!Array.isArray(messages)) return
 
       const status = unwrap(await api.client.session.status({ query: { directory } })) ?? {}
@@ -140,7 +140,7 @@ export const tui = async (api) => {
       if (!decision.ok) return
 
       await api.client.session.prompt({
-        path: { sessionID },
+        path: { id: sessionID },
         query: { directory },
         body: {
           ...(decision.agent ? { agent: decision.agent } : {}),

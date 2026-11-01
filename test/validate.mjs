@@ -682,6 +682,85 @@ writeJson(globalConfigFile, {
   await hooks.dispose()
 }
 
+group("server: re-enable resets without an idle while disabled (reset_nonce)")
+clearConfigs()
+writeJson(globalConfigFile, {
+  enabled: true,
+  log: false,
+  max_consecutive: 2,
+  message: "just say ok",
+  cooldown_ms: 0,
+})
+{
+  const { ctx, sent, state } = makeCtx({ messages: turn1 })
+  const hooks = await serverPlugin.server(ctx)
+
+  await idle(hooks)
+  equal("first continuation", sent.length, 1)
+
+  state.messages = [user("u1", "do the thing"), assistant("a1"), user("u2", "just say ok"), assistant("a2")]
+  await idle(hooks)
+  equal("second continuation", sent.length, 2)
+
+  state.messages = [
+    user("u1", "do the thing"),
+    assistant("a1"),
+    user("u2", "just say ok"),
+    assistant("a2"),
+    user("u3", "just say ok"),
+    assistant("a3"),
+  ]
+  await idle(hooks)
+  equal("stops at max_consecutive", sent.length, 2)
+
+  // Disable then re-enable with NO idle in between, so the server never observes the disabled
+  // state (wasEnabled stays true). Only the bumped reset_nonce can reset the burst.
+  setEnabled(projectDir, false)
+  setEnabled(projectDir, true)
+  await idle(hooks)
+  equal("the bumped nonce resets the burst", sent.length, 3)
+  await hooks.dispose()
+}
+
+group("server: re-enable clears the already-continued guard")
+clearConfigs()
+writeJson(globalConfigFile, {
+  enabled: true,
+  log: false,
+  max_consecutive: 1,
+  message: "just say ok",
+  cooldown_ms: 0,
+})
+{
+  const { ctx, sent, state } = makeCtx({ messages: turn1 })
+  const hooks = await serverPlugin.server(ctx)
+
+  await idle(hooks)
+  equal("first continuation", sent.length, 1)
+
+  // The transcript gains the injected continue; the last assistant turn is unchanged, so a stale
+  // lastAssistantMessageID would wrongly block the next continuation as already-continued.
+  state.messages = [user("u1", "do the thing"), assistant("a1"), user("u2", "just say ok")]
+  setEnabled(projectDir, false)
+  setEnabled(projectDir, true)
+  await idle(hooks)
+  equal("re-enable continues the same turn again", sent.length, 2)
+  await hooks.dispose()
+}
+
+group("server: startup kicks already-idle sessions")
+clearConfigs()
+writeJson(globalConfigFile, { enabled: true, log: false })
+{
+  const { ctx, sent } = makeCtx({ messages: turn1, status: { ses_1: { type: "idle" } } })
+  const hooks = await serverPlugin.server(ctx)
+  // No idle event is fired; opencode does not re-emit session.idle for an already-idle session,
+  // so the startup sweep must pick it up.
+  await sleep(50)
+  equal("kicks the already-idle session on startup", sent.length, 1)
+  await hooks.dispose()
+}
+
 group("server: v2 event shape")
 clearConfigs()
 writeJson(globalConfigFile, { enabled: true, log: false })

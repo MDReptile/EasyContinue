@@ -72,6 +72,9 @@ export const server = async (ctx) => {
         initialized: false,
         lastEnabled: undefined,
         resetPending: false,
+        // Last reset_nonce seen. A bumped nonce means the plugin was switched on, so the
+        // burst resets even when no session.idle fired while it was disabled.
+        lastNonce: 0,
       }
       states.set(sessionID, state)
     }
@@ -165,12 +168,14 @@ export const server = async (ctx) => {
     if (!messages) return false
 
     // A fresh server process (restart) or a disabled -> enabled transition starts a new burst:
-    // continuations already in the transcript must not count against max_consecutive.
+    // continuations already in the transcript must not count against max_consecutive. The
+    // already-continued guard must also clear, or it would block the first continuation.
     if (!state.initialized || state.resetPending) {
       state.baselineMessageID = newestMessageID(messages)
       state.initialized = true
       state.resetPending = false
       state.lastConsecutive = 0
+      state.lastAssistantMessageID = undefined
     }
 
     const decision = evaluateContinue(messages, config, {
@@ -230,17 +235,22 @@ export const server = async (ctx) => {
       return
     }
 
-    const { config } = loadConfig(directory)
+    const { config, reset_nonce } = loadConfig(directory)
     const wasEnabled = state.lastEnabled
     state.lastEnabled = config.enabled
 
     if (!config.enabled) return
 
-    // Switching the plugin back on starts a new burst: forget the previous burst's backoff so the
-    // first continuation is not delayed by a cooldown that grew before it was disabled.
-    if (wasEnabled === false) {
+    // Switching the plugin back on starts a new burst. The nonce catches a re-enable even when
+    // no session.idle fired while it was disabled (so wasEnabled never became false); the
+    // wasEnabled check covers the case where it did. Either way, forget the previous burst's
+    // backoff and the already-continued guard so the first continuation fires at once.
+    if (wasEnabled === false || reset_nonce !== state.lastNonce) {
+      state.lastNonce = reset_nonce
       state.resetPending = true
       state.lastConsecutive = 0
+      state.lastInjectedAt = 0
+      state.lastAssistantMessageID = undefined
     }
 
     // Backoff is based on how many continuations the previous burst already used.
@@ -337,6 +347,38 @@ export const server = async (ctx) => {
 
   // One line at startup so an install can be verified from the opencode log.
   await writeLog("info", `server ready (enabled=${loadConfig(directory).config.enabled})`)
+
+  // opencode does not emit session.idle for sessions that were already idle before the server
+  // (re)started, so a restart would otherwise leave them stalled forever. Kick them once here.
+  async function kickIdleSessions() {
+    try {
+      if (typeof ctx.client.session.list === "function") {
+        const list = unwrap(await ctx.client.session.list({ query: { directory } }))
+        if (Array.isArray(list)) {
+          for (const session of list) {
+            const sessionID = session?.id
+            if (typeof sessionID === "string" && sessionID) {
+              handleIdle(sessionID).catch(() => {})
+            }
+          }
+        }
+        return
+      }
+    } catch {
+      // Fall through to the status map.
+    }
+    try {
+      const map = unwrap(await ctx.client.session.status({ query: { directory } })) ?? {}
+      for (const [sessionID, status] of Object.entries(map)) {
+        if (status?.type === "idle") {
+          handleIdle(sessionID).catch(() => {})
+        }
+      }
+    } catch {
+      // Best effort; the next genuine idle will pick the session up.
+    }
+  }
+  void kickIdleSessions()
 
   return {
     event: onEvent,

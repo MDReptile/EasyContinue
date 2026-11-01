@@ -197,13 +197,21 @@ export function loadConfig(projectDir) {
   for (const dir of configDirs(projectDir).toReversed()) ordered.push(...configFilesIn(dir))
 
   let merged = { ...DEFAULT_CONFIG }
-  for (const file of ordered) merged = normalizeConfig({ ...merged, ...readConfigFile(file) })
+  let raw = {}
+  for (const file of ordered) {
+    const parsed = readConfigFile(file)
+    raw = { ...raw, ...parsed }
+    merged = normalizeConfig({ ...merged, ...parsed })
+  }
 
   return {
     config: normalizeConfig(merged),
     file: ordered.length ? ordered[ordered.length - 1] : null,
     files: ordered,
     legacy: ordered.some(isLegacyConfigPath),
+    // Bumped by setEnabled on every enable so a re-enable is observable across processes,
+    // even when no session.idle fires while the plugin is off.
+    reset_nonce: numberOr(raw.reset_nonce, 0),
   }
 }
 
@@ -232,7 +240,11 @@ export function setEnabled(projectDir, enabled) {
   const target = configTargetFile(projectDir)
   const existing = existsSync(target) ? readConfigFile(target) : {}
   mkdirSync(dirname(target), { recursive: true })
-  writeFileSync(target, JSON.stringify({ ...existing, enabled }, null, 2) + "\n", "utf8")
+  const next = { ...existing, enabled }
+  // Every enable starts a fresh burst. The server and TUI read the nonce and reset their
+  // counters when it changes, so a re-enable resets even if no idle fired while disabled.
+  if (enabled) next.reset_nonce = Date.now()
+  writeFileSync(target, JSON.stringify(next, null, 2) + "\n", "utf8")
   return target
 }
 

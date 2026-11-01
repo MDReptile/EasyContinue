@@ -321,7 +321,7 @@ console.log("\ntui: kick-on-enable")
   await settle()
   equal("kicks the idle session once", captured.prompts.length, 1)
   equal("kick uses the configured text", captured.prompts[0]?.body?.parts?.[0]?.text, "continue")
-  equal("kick uses the v2 session path shape", captured.prompts[0]?.path?.sessionID, "ses_1")
+  equal("kick uses the session id path shape", captured.prompts[0]?.path?.id, "ses_1")
   equal("kick carries the agent forward", captured.prompts[0]?.body?.agent, "build")
 }
 
