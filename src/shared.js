@@ -11,8 +11,24 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
 
 export const PLUGIN_ID = "easy-continue"
+/**
+ * Plugin version, taken from the package.json next to the installed plugin folder so there is
+ * exactly one source of truth. Falls back to "0.0.0" if the file cannot be read, since a missing
+ * version string must never stop the plugin from loading.
+ */
+export const PLUGIN_VERSION = (() => {
+  try {
+    const pkg = JSON.parse(
+      readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "package.json"), "utf8"),
+    )
+    return typeof pkg.version === "string" && pkg.version ? pkg.version : "0.0.0"
+  } catch {
+    return "0.0.0"
+  }
+})()
 /** Canonical config filename, without the extension. */
 export const CONFIG_BASENAME = "easycontinue"
 /** Pre-rename filename. Still read so existing settings carry over, never written. */

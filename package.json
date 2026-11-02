@@ -1,6 +1,6 @@
 {
   "name": "opencode-easy-continue",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "description": "EasyContinue for opencode: keeps long tasks moving, with an /easycontinue slash command and a live status indicator.",
   "type": "module",
   "main": "./src/server.js",

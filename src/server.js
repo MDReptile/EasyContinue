@@ -12,6 +12,7 @@
  */
 import {
   PLUGIN_ID,
+  PLUGIN_VERSION,
   effectiveCooldown,
   evaluateContinue,
   isIdleStatus,
@@ -346,7 +347,7 @@ export const server = async (ctx) => {
   }
 
   // One line at startup so an install can be verified from the opencode log.
-  await writeLog("info", `server ready (enabled=${loadConfig(directory).config.enabled})`)
+  await writeLog("info", `server ready (v${PLUGIN_VERSION}, enabled=${loadConfig(directory).config.enabled})`)
 
   // opencode does not emit session.idle for sessions that were already idle before the server
   // (re)started, so a restart would otherwise leave them stalled forever. Kick them once here.

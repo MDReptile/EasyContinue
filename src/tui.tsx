@@ -15,6 +15,7 @@
  */
 import { createSignal } from "solid-js"
 import {
+  PLUGIN_VERSION,
   countTrailingContinues,
   describeConfig,
   ensureConfigFile,
@@ -92,6 +93,7 @@ export const tui = async (api) => {
         <text fg={on() ? theme().success : theme().textMuted}>{on() ? "●" : "○"}</text>
         <text fg={on() ? theme().success : theme().textMuted}>EasyContinue</text>
         <text fg={on() ? theme().text : theme().textMuted}>{on() ? "ON" : "OFF"}</text>
+        <text fg={theme().textMuted}>v{PLUGIN_VERSION}</text>
         <text fg={theme().textMuted}>
           {on() ? describeConfig(config(), sessionUsage()) : `/${SLASH_NAME} to enable`}
         </text>
@@ -272,7 +274,7 @@ export const tui = async (api) => {
       body: {
         service: id,
         level: "info",
-        message: `tui ready: /${SLASH_NAME} registered, app_bottom slot mounted, enabled=${config().enabled}`,
+        message: `tui ready (v${PLUGIN_VERSION}): /${SLASH_NAME} registered, app_bottom slot mounted, enabled=${config().enabled}`,
       },
     })
   } catch {
