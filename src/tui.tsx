@@ -1,33 +1,36 @@
 /** @jsxImportSource @opentui/solid */
 /**
- * EasyContinue - TUI entrypoint.
+ * EasyContinue - TUI entrypoint (opencode 2.x plugin API).
  *
  * Adds the two things the original auto-continue plugin lacks:
  *   1. an `/easycontinue` slash command (aliases `/ec`, `/auto-continue`) to toggle it
  *   2. an `/editeasycontinueconfig` command that opens the config file in your OS editor
- *   3. a persistent status line in the `app_bottom` host slot showing on/off state
+ *   3. a persistent status indicator appended to the `prompt.footer.status` slot
  *
- * Exported as `default { id, tui }` because opencode resolves a plugin package's
- * `exports["./tui"]` entrypoint for the TUI runtime.
+ * Exported as `default { id, setup }` because opencode 2.x validates the TUI module's default
+ * export against `{ id, effect } | { id, setup }` ("Invalid V2 TUI plugin module" otherwise).
+ * `setup(api)` receives the 2.x TUI host: `api.ui.slot(...)`, `api.keymap.layer(...)`,
+ * `api.client` (the v2 SDK client), `api.data` (the synced store), `api.theme`, etc.
  *
  * The server half (src/server.js) runs in a different process, so the toggle is persisted
  * to the same config file both halves read.
  */
 import { createSignal } from "solid-js"
 import {
+  PLUGIN_ID,
   PLUGIN_VERSION,
   countTrailingContinues,
   describeConfig,
   ensureConfigFile,
   evaluateContinue,
-  isIdleStatus,
   loadConfig,
   newestMessageID,
+  sessionIsBusy,
   setEnabled,
   unwrap,
 } from "./shared.js"
 
-const id = "easy-continue"
+const id = PLUGIN_ID
 const COMMAND_NAME = "easy-continue.toggle"
 const SLASH_NAME = "easycontinue"
 const SLASH_ALIASES = ["ec", "auto-continue", "autocontinue", "ac"]
@@ -39,10 +42,27 @@ const EDIT_SLASH_ALIASES = ["ecconfig"]
 const EDIT_COMMAND_TITLE = "EasyContinue — edit config"
 const EDIT_COMMAND_DESC = "Open the EasyContinue config file in your default editor"
 
-export const tui = async (api) => {
-  const projectDir = () => api.state.path?.directory || api.state.path?.worktree || process.cwd()
+/**
+ * Events that change what the indicator shows (transcript tail, busy state, or config file).
+ * The 2.x event bus renamed the v1 names; `session.idle`/`message.updated` never arrive.
+ */
+const PUMP_EVENTS = [
+  "session.execution.started",
+  "session.execution.succeeded",
+  "session.execution.failed",
+  "session.execution.interrupted",
+  "session.inbox.enqueued",
+  "session.inbox.delivered",
+  "session.deleted",
+]
+
+export const setup = async (api) => {
+  const projectDir = () => api.location?.directory ?? process.cwd()
 
   const [config, setConfig] = createSignal(loadConfig(projectDir()).config)
+
+  /** How many continuations the currently-viewed session has already spent (undefined = unknown). */
+  const [usage, setUsage] = createSignal(undefined)
 
   /**
    * Where each session's current burst starts. Set on first sight (so restarting opencode resets
@@ -50,87 +70,137 @@ export const tui = async (api) => {
    */
   const baselines = new Map()
 
+  const cleanups = []
+  let disposed = false
+  let usageSeq = 0
+
   function refresh() {
     setConfig(loadConfig(projectDir()).config)
+  }
+
+  function currentSessionID() {
+    let current
+    try {
+      current = api.ui?.router?.current?.()
+    } catch {
+      return undefined
+    }
+    if (!current || current.type !== "session") return undefined
+    return typeof current.sessionID === "string" && current.sessionID ? current.sessionID : undefined
   }
 
   /* ------------------------------------------------------------- indicator -- */
 
   /**
-   * How many continuations the current session has already spent.
-   *
-   * Measured from the TUI's own synced transcript rather than the server: the two processes share
-   * no memory, and reading the local store avoids a request per render. Only the tail matters, so
-   * this stays correct even if the store is not holding the whole session.
-   *
-   * Returns undefined when there is no current session to measure, and the indicator then falls back
-   * to showing the configured cap on its own.
+   * How many continuations the current session has already spent, counted from the live
+   * transcript (`session.context` = everything after the last compaction; only the tail
+   * matters). Fetched asynchronously and pushed into a signal so the slot re-renders.
    */
-  function sessionUsage() {
-    const current = api.route.current
-    if (!current || current.name !== "session") return undefined
-
-    const sessionID = current.params?.sessionID
-    if (typeof sessionID !== "string" || !sessionID) return undefined
-
-    try {
-      const messages = api.state.session?.messages?.(sessionID) ?? []
-      const withParts = messages.map((info) => ({ info, parts: api.state.part?.(info.id) ?? [] }))
-      if (!baselines.has(sessionID) && withParts.length) {
-        baselines.set(sessionID, newestMessageID(withParts))
-      }
-      return countTrailingContinues(withParts, config().message, baselines.get(sessionID))
-    } catch {
-      return undefined
+  function refreshUsage(sessionID = currentSessionID()) {
+    if (disposed || typeof sessionID !== "string" || !sessionID) {
+      setUsage(undefined)
+      return
     }
+    const seq = ++usageSeq
+    void (async () => {
+      try {
+        const messages = unwrap(await api.client.session.context({ sessionID }))
+        if (seq !== usageSeq || disposed) return
+        if (!Array.isArray(messages)) return
+        if (!baselines.has(sessionID) && messages.length) {
+          baselines.set(sessionID, newestMessageID(messages))
+        }
+        setUsage(countTrailingContinues(messages, config().message, baselines.get(sessionID)))
+      } catch {
+        if (seq === usageSeq && !disposed) setUsage(undefined)
+      }
+    })()
   }
 
   function Indicator() {
-    const theme = () => api.theme.current
+    const theme = () => api.theme
     const on = () => config().enabled
+    // Hue groups are shade-keyed objects (`hue.green[200]`); fall back to plain text colors so
+    // an unusual theme can never render an undefined color.
+    const onColor = () => theme().hue?.green?.[200] ?? theme().text.base
+    const offColor = () => theme().text.muted
     return (
       <box width="100%" flexShrink={0} flexDirection="row" gap={1} paddingLeft={2} paddingRight={2}>
-        <text fg={on() ? theme().success : theme().textMuted}>{on() ? "●" : "○"}</text>
-        <text fg={on() ? theme().success : theme().textMuted}>EasyContinue</text>
-        <text fg={on() ? theme().text : theme().textMuted}>{on() ? "ON" : "OFF"}</text>
-        <text fg={theme().textMuted}>v{PLUGIN_VERSION}</text>
-        <text fg={theme().textMuted}>
-          {on() ? describeConfig(config(), sessionUsage()) : `/${SLASH_NAME} to enable`}
+        <text fg={on() ? onColor() : offColor()}>{on() ? "●" : "○"}</text>
+        <text fg={on() ? onColor() : offColor()}>EasyContinue</text>
+        <text fg={on() ? theme().text.base : offColor()}>{on() ? "ON" : "OFF"}</text>
+        <text fg={theme().text.muted}>v{PLUGIN_VERSION}</text>
+        <text fg={theme().text.muted}>
+          {on() ? describeConfig(config(), usage()) : `/${SLASH_NAME} to enable`}
         </text>
       </box>
     )
   }
 
-  api.slots.register({
-    order: 200,
-    slots: {
-      app_bottom: () => <Indicator />,
-    },
+  // `prompt.footer.status` is the 2.x replacement for the v1 bottom-of-screen slot. The host
+  // wants exactly one placement key; `append` mounts alongside the built-in status content.
+  api.ui.slot({
+    append: "prompt.footer.status",
+    render: () => <Indicator />,
   })
 
-  // Pick up external edits to the config file without polling.
-  api.event.on("session.idle", () => refresh())
+  /* --------------------------------------------------------- event pump ---- */
+
+  /**
+   * The TUI has no local config watcher, so piggyback on the event stream: any session event
+   * re-reads the config file (picks up external edits without polling) and refreshes the
+   * current session's continuation count.
+   */
+  async function startEventPump() {
+    try {
+      const stream = await api.client?.event?.subscribe?.({ types: PUMP_EVENTS })
+      if (!stream) return
+      cleanups.push(() => {
+        try {
+          stream.return?.()
+        } catch {
+          // best effort
+        }
+      })
+      for await (const event of stream) {
+        if (disposed) break
+        refresh()
+        const sessionID = event?.data?.sessionID
+        if (sessionID && sessionID === currentSessionID()) refreshUsage(sessionID)
+      }
+    } catch {
+      // The indicator still refreshes on toggles; the pump is a convenience, not core.
+    }
+  }
+  void startEventPump()
+  refreshUsage()
 
   /* ---------------------------------------------------------------- toggle -- */
 
+  function isBusy(sessionID) {
+    try {
+      const status = api.data?.session?.status?.(sessionID)
+      if (status === undefined) return false
+      return String(status) === "running"
+    } catch {
+      return false
+    }
+  }
+
   /**
    * When EasyContinue is switched on while the current session is already sitting idle,
-   * nothing would happen until the next idle event - so kick it once, using exactly the
-   * same decision rules as the server half.
+   * nothing would happen until the next execution completes - so kick it once, using exactly
+   * the same decision rules as the server half.
    */
   async function kickCurrentSession() {
-    const current = api.route.current
-    if (!current || current.name !== "session") return
-    const sessionID = current.params?.sessionID
-    if (typeof sessionID !== "string" || !sessionID) return
+    const sessionID = currentSessionID()
+    if (!sessionID) return
 
     try {
-      const directory = projectDir()
-      const messages = unwrap(await api.client.session.messages({ path: { id: sessionID }, query: { directory } }))
-      if (!Array.isArray(messages)) return
+      if (isBusy(sessionID)) return
 
-      const status = unwrap(await api.client.session.status({ query: { directory } })) ?? {}
-      if (!isIdleStatus(status, sessionID)) return
+      const messages = unwrap(await api.client.session.context({ sessionID }))
+      if (!Array.isArray(messages)) return
 
       if (!baselines.has(sessionID)) {
         baselines.set(sessionID, newestMessageID(messages))
@@ -141,17 +211,22 @@ export const tui = async (api) => {
       })
       if (!decision.ok) return
 
-      await api.client.session.prompt({
-        path: { id: sessionID },
-        query: { directory },
-        body: {
-          ...(decision.agent ? { agent: decision.agent } : {}),
-          ...(decision.model ? { model: decision.model } : {}),
-          parts: [{ type: "text", text: config().message }],
-        },
-      })
+      // A 2.x session keeps its own agent/model, so the continuation is just the text.
+      await api.client.session.prompt({ sessionID, prompt: { text: config().message } })
     } catch {
       // Best effort only - the server half will pick the session up on the next idle.
+    }
+  }
+
+  function toast(spec) {
+    try {
+      if (typeof api.ui?.toast?.show === "function") {
+        api.ui.toast.show(spec)
+      } else if (typeof api.ui?.toast === "function") {
+        api.ui.toast(spec)
+      }
+    } catch {
+      // Toasts are best effort.
     }
   }
 
@@ -162,7 +237,7 @@ export const tui = async (api) => {
     try {
       file = setEnabled(projectDir(), next)
     } catch (error) {
-      api.ui.toast({
+      toast({
         variant: "error",
         title: "EasyContinue",
         message: `Could not write the config file: ${String(error)}`,
@@ -171,8 +246,9 @@ export const tui = async (api) => {
     }
 
     refresh()
+    refreshUsage()
 
-    api.ui.toast({
+    toast({
       variant: next ? "success" : "warning",
       title: "EasyContinue",
       message: next ? `Auto-continue enabled · ${file}` : "Auto-continue disabled",
@@ -184,6 +260,7 @@ export const tui = async (api) => {
       // count against max_consecutive.
       baselines.clear()
       await kickCurrentSession()
+      refreshUsage()
     }
   }
 
@@ -198,7 +275,7 @@ export const tui = async (api) => {
     try {
       file = ensureConfigFile(projectDir())
     } catch (error) {
-      api.ui.toast({
+      toast({
         variant: "error",
         title: "EasyContinue",
         message: `Could not create the config file: ${String(error)}`,
@@ -207,7 +284,7 @@ export const tui = async (api) => {
     }
 
     const reportFailure = (error) => {
-      api.ui.toast({
+      toast({
         variant: "error",
         title: "EasyContinue",
         message: `Could not open an editor: ${String(error)}`,
@@ -226,7 +303,7 @@ export const tui = async (api) => {
 
       child.on("error", reportFailure)
       child.unref()
-      api.ui.toast({ variant: "info", title: "EasyContinue", message: `Opening ${file}`, duration: 4000 })
+      toast({ variant: "info", title: "EasyContinue", message: `Opening ${file}`, duration: 4000 })
     } catch (error) {
       reportFailure(error)
     }
@@ -242,44 +319,59 @@ export const tui = async (api) => {
     void openConfig()
   }
 
-  api.keymap.registerLayer({
+  // 2.x command spec: `id` plus the `palette` flag plus a `slash: { name, aliases }` block.
+  // The v1 slash-name/slash-aliases/category keys no longer exist. The host untracks and re-evaluates
+  // the layer, so it must be handed a function returning the spec, not the spec object itself.
+  // `mode: "global"` is required: a modeless layer defaults to "base", which is only active when no
+  // other mode is on the stack (modal dialogs, menus, the composer, and the autocomplete popup all
+  // push one) - and while the layer is inactive the popup swallows Enter, so slash input does nothing.
+  api.keymap.layer(() => ({
+    mode: "global",
     commands: [
       {
-        namespace: "palette",
-        name: COMMAND_NAME,
+        id: COMMAND_NAME,
         title: COMMAND_TITLE,
-        desc: COMMAND_DESC,
-        category: "EasyContinue",
-        slashName: SLASH_NAME,
-        slashAliases: SLASH_ALIASES,
+        description: COMMAND_DESC,
+        group: "EasyContinue",
+        palette: true,
+        slash: { name: SLASH_NAME, aliases: SLASH_ALIASES },
         run: runToggle,
       },
       {
-        namespace: "palette",
-        name: EDIT_COMMAND_NAME,
+        id: EDIT_COMMAND_NAME,
         title: EDIT_COMMAND_TITLE,
-        desc: EDIT_COMMAND_DESC,
-        category: "EasyContinue",
-        slashName: EDIT_SLASH_NAME,
-        slashAliases: EDIT_SLASH_ALIASES,
+        description: EDIT_COMMAND_DESC,
+        group: "EasyContinue",
+        palette: true,
+        slash: { name: EDIT_SLASH_NAME, aliases: EDIT_SLASH_ALIASES },
         run: runEditConfig,
       },
     ],
-  })
+  }))
 
-  // One line in the opencode log, so a half-installed plugin is easy to spot: the server half
-  // logs "server ready" from opencode.json, this one comes from tui.json.
+  // One line so a half-installed plugin is easy to spot: the server half logs "server ready"
+  // from opencode.json, this one comes from the TUI (cli.json). Best effort - the 2.x SDK may
+  // not expose app.log at all.
   try {
     await api.client?.app?.log?.({
-      body: {
-        service: id,
-        level: "info",
-        message: `tui ready (v${PLUGIN_VERSION}): /${SLASH_NAME} registered, app_bottom slot mounted, enabled=${config().enabled}`,
-      },
+      service: id,
+      level: "info",
+      message: `tui ready (v${PLUGIN_VERSION}): /${SLASH_NAME} registered, prompt.footer.status slot mounted, enabled=${config().enabled}`,
     })
   } catch {
     // Logging is best effort and must never break plugin startup.
   }
+
+  return async () => {
+    disposed = true
+    for (const cleanup of cleanups) {
+      try {
+        await cleanup()
+      } catch {
+        // best effort
+      }
+    }
+  }
 }
 
-export default { id, tui }
+export default { id, setup }

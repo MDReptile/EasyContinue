@@ -11,6 +11,8 @@ import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { homedir } from "node:os"
 
+import { messageEntry } from "../src/shared.js"
+
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const profile = join(packageRoot, ".test-profile", "reenable")
 const configHome = join(profile, "config")
@@ -48,7 +50,7 @@ async function waitForServer(timeoutMs = 180000) {
   const end = Date.now() + timeoutMs
   while (Date.now() < end) {
     try {
-      const response = await fetch(`${base}/app`)
+      const response = await fetch(`${base}/api/health`)
       if (response.ok) return true
     } catch {}
     await new Promise((resolve) => setTimeout(resolve, 500))
@@ -56,21 +58,20 @@ async function waitForServer(timeoutMs = 180000) {
   return false
 }
 
-function textOf(message) {
-  return (message.parts ?? [])
-    .filter((part) => part?.type === "text" && typeof part.text === "string")
-    .map((part) => part.text)
-    .join(" ")
-    .trim()
-}
-
+/** 2.x `/session/{id}/context` returns the active transcript (after the last compaction). */
 async function getMessages(sessionID) {
-  const response = await fetch(`${base}/session/${sessionID}/message`)
-  return response.json()
+  const response = await fetch(`${base}/api/session/${sessionID}/context`)
+  const json = await response.json()
+  return Array.isArray(json) ? json : (json?.data ?? [])
 }
 
 function countContinues(messages, wanted) {
-  return messages.filter((item) => item.info?.role === "user" && textOf(item) === wanted).length
+  let count = 0
+  for (const item of messages) {
+    const entry = messageEntry(item)
+    if (entry?.role === "user" && entry.text === wanted) count++
+  }
+  return count
 }
 
 async function waitForContinues(sessionID, wanted, target, timeoutMs) {
@@ -84,15 +85,12 @@ async function waitForContinues(sessionID, wanted, target, timeoutMs) {
   return messages
 }
 
+// The session inherits the profile's default model, so prompts only carry text.
 async function sendPrompt(sessionID, text) {
-  const [providerID, ...modelParts] = model.split("/")
-  const response = await fetch(`${base}/session/${sessionID}/message`, {
+  const response = await fetch(`${base}/api/session/${sessionID}/prompt`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      model: { providerID, modelID: modelParts.join("/") },
-      parts: [{ type: "text", text }],
-    }),
+    body: JSON.stringify({ prompt: { text } }),
   })
   if (!response.ok) {
     throw new Error(`prompt failed: ${response.status} ${await response.text()}`)
@@ -123,12 +121,13 @@ async function startServer() {
 }
 
 async function newSession() {
-  const response = await fetch(`${base}/session`, {
+  const response = await fetch(`${base}/api/session`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: "{}",
   })
-  return response.json()
+  const json = await response.json()
+  return json?.data ?? json
 }
 
 const wanted = "just say ok"
@@ -193,7 +192,7 @@ async function main() {
   let count = countContinues(messages, wanted)
   log(`phase 1: ${count}/2 continuations (expect 2)`)
   if (count !== 2) {
-    log(`FAIL: plugin never reached max_consecutive. messages=${JSON.stringify(messages.map((m) => ({ role: m.info?.role, text: textOf(m) })))}`)
+    log(`FAIL: plugin never reached max_consecutive. messages=${JSON.stringify(messages.map((m) => messageEntry(m) ?? {}))}`)
     stop(server.child)
     process.exit(1)
   }

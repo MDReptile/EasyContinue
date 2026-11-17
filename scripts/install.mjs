@@ -6,7 +6,8 @@
  *   node scripts/install.mjs --dry-run  # show what would happen
  *
  * It copies this package to <config>/plugins/easy-continue and adds
- * "./plugins/easy-continue" to the "plugin" array of <config>/opencode.json.
+ * "./plugins/easy-continue" to the plugin lists of <config>/opencode.json (server half)
+ * and <config>/cli.json (TUI half, opencode 2.x).
  *
  * The folder is addressed through a relative spec on purpose: opencode resolves a plugin
  * package's exports["./server"] and exports["./tui"] entrypoints, so both the server and
@@ -92,7 +93,8 @@ const configDir = join(xdg && xdg.trim() ? xdg : join(homedir(), ".config"), "op
 const pluginsDir = join(configDir, "plugins")
 const targetDir = join(pluginsDir, "easy-continue")
 const configFile = join(configDir, "opencode.json")
-const tuiConfigFile = join(configDir, "tui.json")
+const cliConfigFile = join(configDir, "cli.json")
+const legacyTuiConfigFile = join(configDir, "tui.json")
 const spec = "./plugins/easy-continue"
 
 function log(message) {
@@ -131,13 +133,14 @@ function isLegacyAutoContinue(entry) {
 }
 
 /**
- * The server runtime reads plugins from opencode.json; the TUI runtime reads them from
- * tui.json (TuiConfig -> ConfigPaths.fileInDirectory(config, "tui")). Both files must list the
+ * The server runtime reads plugins from opencode.json ("plugin" array); the 2.x CLI/TUI runtime
+ * reads them from cli.json ("plugins" array, plural). Older opencode used tui.json for the TUI
+ * half, which 2.3.0 migrates into cli.json automatically. Both current files must list the
  * package - each runtime then loads its own exports["./server"] / exports["./tui"] entrypoint.
  * Listing it only in opencode.json loads the server half but leaves the TUI half unloaded,
  * which means no slash command and no status indicator.
  */
-function patchPluginList(file, label, defaults = {}) {
+function patchPluginList(file, label, { key = "plugin", defaults = {} } = {}) {
   let config = {}
   let bom = false
   if (existsSync(file)) {
@@ -147,13 +150,13 @@ function patchPluginList(file, label, defaults = {}) {
       config = JSON.parse(stripJsonComments(stripBom(text)))
     } catch (error) {
       console.error(`Could not parse ${file}: ${error.message}`)
-      console.error(`Add "${spec}" to its "plugin" array by hand.`)
+      console.error(`Add "${spec}" to its "${key}" array by hand.`)
       process.exitCode = 1
       return { removed: [], found: [] }
     }
   }
 
-  const plugins = Array.isArray(config.plugin) ? config.plugin : []
+  const plugins = Array.isArray(config[key]) ? config[key] : []
   const found = plugins.filter(isLegacyAutoContinue)
   const removed = keepLegacy ? [] : found
   const kept = plugins.filter((entry) => !removed.includes(entry))
@@ -170,7 +173,7 @@ function patchPluginList(file, label, defaults = {}) {
 
   if (!dryRun) {
     if (existsSync(file)) writeFileSync(`${file}.bak`, readFileSync(file, "utf8"))
-    const body = JSON.stringify({ ...defaults, ...config, plugin: next }, null, 2) + "\n"
+    const body = JSON.stringify({ ...defaults, ...config, [key]: next }, null, 2) + "\n"
     // Keep a BOM if the file had one, so editors that added it do not flip-flop.
     writeFileSync(file, (bom ? "\uFEFF" : "") + body, "utf8")
   }
@@ -183,32 +186,34 @@ function patchPluginList(file, label, defaults = {}) {
 }
 
 /**
- * opencode's own tui-migrate moves theme/keybinds/tui out of opencode.json into tui.json,
- * but skips any directory that already has a tui.json. Since this installer creates one, it
- * carries those keys over itself so an existing setup is not silently ignored.
+ * opencode's own migration moves theme/keybinds/tui out of opencode.json (and the old tui.json)
+ * into cli.json, but only once. If this installer creates cli.json before opencode has migrated
+ * anything, it carries those keys over itself so an existing setup is not silently ignored.
  */
-function tuiDefaults() {
-  if (existsSync(tuiConfigFile)) return {}
-  const defaults = { $schema: "https://opencode.ai/tui.json" }
-  if (!existsSync(configFile)) return defaults
-  try {
-    const server = readJsonFile(configFile)
-    for (const key of ["theme", "keybinds", "tui"]) {
-      if (server[key] !== undefined) defaults[key] = server[key]
+function cliDefaults() {
+  if (existsSync(cliConfigFile)) return {}
+  const defaults = { $schema: "https://opencode.ai/v2/cli.json" }
+  for (const file of [configFile, legacyTuiConfigFile]) {
+    if (!existsSync(file)) continue
+    try {
+      const source = readJsonFile(file)
+      for (const key of ["theme", "keybinds", "tui"]) {
+        if (source[key] !== undefined && defaults[key] === undefined) defaults[key] = source[key]
+      }
+    } catch {
+      // An unreadable config file is reported by patchPluginList below.
     }
-  } catch {
-    // An unreadable opencode.json is reported by patchPluginList below.
   }
   return defaults
 }
 
 const serverConfig = patchPluginList(configFile, "opencode.json")
-const tuiConfig = patchPluginList(tuiConfigFile, "tui.json", tuiDefaults())
+const cliConfig = patchPluginList(cliConfigFile, "cli.json", { key: "plugins", defaults: cliDefaults() })
 
-if (keepLegacy && (serverConfig.found.length || tuiConfig.found.length)) {
+if (keepLegacy && (serverConfig.found.length || cliConfig.found.length)) {
   console.log("")
   console.log("Note: --keep-legacy was passed, so the original auto-continue plugin stays enabled.")
-  console.log("Both plugins inject on session.idle, so expect doubled continuations.")
+  console.log("Both plugins inject when a session finishes, so expect doubled continuations.")
 }
 
 /* ------------------------------------------------------ config file migration -- */
@@ -240,4 +245,4 @@ migrateConfigFile()
 console.log("")
 console.log("Done. Restart opencode, then use /easycontinue (or /ec) to toggle it.")
 console.log("Use /editeasycontinueconfig (or /ecconfig) to open the config file in your editor.")
-console.log("The current state is always visible in the status line at the bottom of the TUI.")
+console.log("The current state is always visible in the status area under the prompt input.")

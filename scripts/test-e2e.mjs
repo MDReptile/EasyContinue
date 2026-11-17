@@ -16,6 +16,8 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
+import { messageEntry } from "../src/shared.js"
+
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const profile = process.env.E2E_PROFILE || join(packageRoot, ".test-profile", "e2e")
 const configHome = join(profile, "config")
@@ -56,7 +58,7 @@ async function waitForServer(timeoutMs = 180000) {
   const end = Date.now() + timeoutMs
   while (Date.now() < end) {
     try {
-      const response = await fetch(`${base}/app`)
+      const response = await fetch(`${base}/api/health`)
       if (response.ok) return true
     } catch {
       // Not listening yet.
@@ -66,12 +68,24 @@ async function waitForServer(timeoutMs = 180000) {
   return false
 }
 
-function textOf(message) {
-  return (message.parts ?? [])
-    .filter((part) => part?.type === "text" && typeof part.text === "string")
-    .map((part) => part.text)
-    .join(" ")
-    .trim()
+/** 2.x `/session/{id}/context` returns the active transcript (after the last compaction). */
+async function getMessages(sessionID) {
+  const response = await fetch(`${base}/api/session/${sessionID}/context`)
+  const json = await response.json()
+  return Array.isArray(json) ? json : (json?.data ?? [])
+}
+
+function countContinues(messages, wanted) {
+  let count = 0
+  for (const item of messages) {
+    const entry = messageEntry(item)
+    if (entry?.role === "user" && entry.text === wanted) count++
+  }
+  return count
+}
+
+function preview(messages) {
+  return JSON.stringify(messages.map((item) => messageEntry(item) ?? {}))
 }
 
 async function main() {
@@ -133,22 +147,20 @@ async function main() {
     }
     log("server is up")
 
-    const sessionResponse = await fetch(`${base}/session`, {
+    const sessionResponse = await fetch(`${base}/api/session`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: "{}",
     })
-    const session = await sessionResponse.json()
+    const sessionJson = await sessionResponse.json()
+    const session = sessionJson?.data ?? sessionJson
     log(`session ${session.id}`)
 
-    const [providerID, ...modelParts] = model.split("/")
-    const promptResponse = await fetch(`${base}/session/${session.id}/message`, {
+    // The session inherits the profile's default model, so the prompt only carries text.
+    const promptResponse = await fetch(`${base}/api/session/${session.id}/prompt`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        model: { providerID, modelID: modelParts.join("/") },
-        parts: [{ type: "text", text: "Reply with exactly: OK" }],
-      }),
+      body: JSON.stringify({ prompt: { text: "Reply with exactly: OK" } }),
     })
     if (!promptResponse.ok) {
       fail(`prompt failed: ${promptResponse.status} ${await promptResponse.text()}`)
@@ -160,31 +172,25 @@ async function main() {
     const deadline = Date.now() + 90000
     let messages = []
     while (Date.now() < deadline) {
-      const response = await fetch(`${base}/session/${session.id}/message`)
-      messages = await response.json()
-      const continues = messages.filter((item) => item.info?.role === "user" && textOf(item) === wanted)
-      if (continues.length >= 2) break
+      messages = await getMessages(session.id)
+      if (countContinues(messages, wanted) >= 2) break
       await new Promise((resolve) => setTimeout(resolve, 1000))
     }
 
-    const continues = messages.filter((item) => item.info?.role === "user" && textOf(item) === wanted)
-    if (continues.length !== 2) {
-      fail(
-        `expected exactly 2 continuations, got ${continues.length}; messages=${JSON.stringify(
-          messages.map((item) => ({ role: item.info?.role, text: textOf(item) })),
-        )}`,
-      )
+    const continues = countContinues(messages, wanted)
+    if (continues !== 2) {
+      fail(`expected exactly 2 continuations, got ${continues}; messages=${preview(messages)}`)
       return
     }
 
     // Give the plugin a chance to (incorrectly) send a third continuation.
     await new Promise((resolve) => setTimeout(resolve, 10000))
-    const settled = await (await fetch(`${base}/session/${session.id}/message`)).json()
-    const settledContinues = settled.filter((item) => item.info?.role === "user" && textOf(item) === wanted)
-    if (settledContinues.length === 2) {
+    const settled = await getMessages(session.id)
+    const settledContinues = countContinues(settled, wanted)
+    if (settledContinues === 2) {
       log("PASS: plugin stopped at max_consecutive=2 (no third continuation)")
     } else {
-      fail(`expected 2 continuations after settling, got ${settledContinues.length}`)
+      fail(`expected 2 continuations after settling, got ${settledContinues}`)
     }
   } finally {
     stop(child)

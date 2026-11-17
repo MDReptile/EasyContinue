@@ -118,43 +118,103 @@ function textOf(node) {
   return textOf(children)
 }
 
-function makeApi(options = {}) {
-  const captured = { slots: [], commands: [], events: [], toasts: [], prompts: [], logs: [] }
-  const api = {
-    app: { version: "1.18.35" },
-    state: {
-      path: { directory: projectDir, worktree: projectDir, config: join(configHome, "opencode") },
-      // Stands in for the TUI's synced transcript, which the indicator reads the budget from.
-      session: { messages: () => options.transcript ?? [] },
-      part: (messageID) => (options.parts ?? {})[messageID] ?? [],
+/** Queue-backed async iterable standing in for the 2.x `client.event.subscribe` stream. */
+function makeEvents() {
+  const queue = []
+  let waiting = null
+  let closed = false
+  const stream = {
+    [Symbol.asyncIterator]() {
+      return {
+        next() {
+          if (queue.length) return Promise.resolve({ done: false, value: queue.shift() })
+          if (closed) return Promise.resolve({ done: true, value: undefined })
+          return new Promise((resolve) => {
+            waiting = resolve
+          })
+        },
+        return() {
+          closed = true
+          const resolve = waiting
+          waiting = null
+          if (resolve) resolve({ done: true, value: undefined })
+          return Promise.resolve({ done: true, value: undefined })
+        },
+      }
     },
-    theme: { current: { success: "SUCCESS", text: "TEXT", textMuted: "MUTED" } },
-    route: { current: options.route ?? { name: "session", params: { sessionID: "ses_1" } } },
-    ui: { toast: (input) => captured.toasts.push(input) },
-    event: { on: (type, handler) => captured.events.push({ type, handler }) },
-    slots: { register: (slotPlugin) => captured.slots.push(slotPlugin) },
-    keymap: { registerLayer: (layer) => captured.commands.push(...(layer.commands ?? [])) },
-    // Deliberately absent: the plugin must not depend on the deprecated api.command shim.
-    command: undefined,
+  }
+  return {
+    stream,
+    push(event) {
+      if (closed) return
+      const resolve = waiting
+      waiting = null
+      if (resolve) resolve({ done: false, value: event })
+      else queue.push(event)
+    },
+  }
+}
+
+function makeApi(options = {}) {
+  const captured = { slotClaims: [], layers: [], layerSpecs: [], commands: [], toasts: [], prompts: [], logs: [], subscribeSpec: null }
+  const events = makeEvents()
+  const api = {
+    options: {},
+    location: { directory: projectDir },
+    app: { version: "2.3.0", channel: "latest" },
+    theme: { hue: { green: { 200: "GREEN" } }, text: { base: "TEXT", muted: "MUTED" } },
+    themeMode: () => "dark",
+    data: {
+      session: {
+        // null/undefined means idle in the synced store; "running" means busy.
+        status: (sessionID) => options.statuses?.[sessionID],
+        get: (sessionID) => ({ id: sessionID }),
+      },
+    },
+    ui: {
+      toast: { show: (spec) => captured.toasts.push(spec) },
+      router: { current: () => options.route ?? { type: "session", sessionID: "ses_1" } },
+      slot: (claim) => captured.slotClaims.push(claim),
+    },
+    // Mirrors the real host: keymap.layer receives a factory (the host untracks and calls it),
+    // and createLayer re-evaluates it, so a plain spec object must be rejected here.
+    keymap: {
+      layer: (layer) => {
+        captured.layers.push(layer)
+        const spec = typeof layer === "function" ? layer() : layer
+        captured.layerSpecs.push(spec)
+        captured.commands.push(...(spec.commands ?? []))
+      },
+    },
+    storage: { store: () => ({}), memory: () => ({}) },
     client: {
       app: { log: async (input) => captured.logs.push(input) },
+      event: {
+        subscribe: (spec) => {
+          captured.subscribeSpec = spec
+          return events.stream
+        },
+      },
       session: {
-        messages: async () => ({ data: options.messages ?? [] }),
-        status: async () => ({ data: options.status ?? {} }),
-        prompt: async (payload) => captured.prompts.push(payload),
+        context: async () => options.messages ?? [],
+        prompt: async (payload) => {
+          captured.prompts.push(payload)
+          return { data: {} }
+        },
       },
     },
   }
-  return { api, captured }
+  return { api, captured, events }
 }
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 40))
 
-/** The toggle command, addressed by name so a registration reorder cannot silently break tests. */
-const toggleCommand = (captured) => captured.commands.find((item) => item.name === "easy-continue.toggle")
+/** The toggle command, addressed by id so a registration reorder cannot silently break tests. */
+const toggleCommand = (captured) => captured.commands.find((item) => item.id === "easy-continue.toggle")
+const renderSlot = (captured) => textOf(captured.slotClaims[0]?.render?.())
 const turn = [
-  { info: { id: "u1", role: "user" }, parts: [{ type: "text", text: "hi" }] },
-  { info: { id: "a1", role: "assistant", agent: "build" }, parts: [{ type: "text", text: "done" }] },
+  { id: "u1", type: "user", text: "hi", time: { created: 1 } },
+  { id: "a1", type: "assistant", agent: "build", content: [{ type: "text", text: "done" }], time: { created: 2 } },
 ]
 
 /* ------------------------------------------------------------ assertions -- */
@@ -162,41 +222,46 @@ const turn = [
 console.log("\ntui: module shape")
 check("default export is an object", typeof plugin === "object" && plugin !== null)
 equal("id", plugin.id, "easy-continue")
-check("exports tui() as a function", typeof plugin.tui === "function")
-check("does not also export server()", plugin.server === undefined)
+check("exports setup() as a function", typeof plugin.setup === "function")
+check("does not carry the v1 tui()/server() keys", plugin.tui === undefined && plugin.server === undefined)
 
 console.log("\ntui: registration")
 {
   setConfig({ enabled: false })
   const { api, captured } = makeApi()
-  await plugin.tui(api)
+  const dispose = await plugin.setup(api)
 
-  equal("registers exactly one slot plugin", captured.slots.length, 1)
-  const slotPlugin = captured.slots[0]
-  check("slot plugin declares slots", Boolean(slotPlugin?.slots))
-  check("slot plugin targets app_bottom", typeof slotPlugin?.slots?.app_bottom === "function")
-  check("slot plugin is ordered", typeof slotPlugin?.order === "number")
+  equal("registers exactly one slot claim", captured.slotClaims.length, 1)
+  const claim = captured.slotClaims[0]
+  equal("slot claim appends to prompt.footer.status", claim.append, "prompt.footer.status")
+  check("slot claim has a render function", typeof claim.render === "function")
+  check(
+    "slot claim carries no other placement key",
+    !("prepend" in claim) && !("before" in claim) && !("after" in claim) && !("replace" in claim),
+  )
 
   equal("registers both commands", captured.commands.length, 2)
-  const command = captured.commands.find((item) => item.name === "easy-continue.toggle")
-  const editCommand = captured.commands.find((item) => item.name === "easy-continue.edit-config")
+  equal("layer is registered as a factory function", typeof captured.layers[0], "function")
+  equal("layer runs in global mode", captured.layerSpecs[0]?.mode, "global")
+  const command = captured.commands.find((item) => item.id === "easy-continue.toggle")
+  const editCommand = captured.commands.find((item) => item.id === "easy-continue.edit-config")
   check("toggle command is registered", Boolean(command))
   check("edit-config command is registered", Boolean(editCommand))
 
-  equal("command lives in the palette namespace", command.namespace, "palette")
-  equal("slash name", command.slashName, "easycontinue")
-  equal("slash aliases", JSON.stringify(command.slashAliases), '["ec","auto-continue","autocontinue","ac"]')
-  equal("command category", command.category, "EasyContinue")
+  equal("command is in the palette", command.palette, true)
+  equal("slash name", command.slash?.name, "easycontinue")
+  equal("slash aliases", JSON.stringify(command.slash?.aliases), '["ec","auto-continue","autocontinue","ac"]')
+  equal("command group", command.group, "EasyContinue")
   check("command title is branded", String(command.title).startsWith("EasyContinue"), command.title)
   check("command has a run handler", typeof command.run === "function")
 
-  equal("edit command namespace", editCommand.namespace, "palette")
-  equal("edit slash name", editCommand.slashName, "editeasycontinueconfig")
-  equal("edit slash aliases", JSON.stringify(editCommand.slashAliases), '["ecconfig"]')
-  equal("edit command category", editCommand.category, "EasyContinue")
+  equal("edit command palette", editCommand.palette, true)
+  equal("edit slash name", editCommand.slash?.name, "editeasycontinueconfig")
+  equal("edit slash aliases", JSON.stringify(editCommand.slash?.aliases), '["ecconfig"]')
+  equal("edit command group", editCommand.group, "EasyContinue")
   check("edit command has a run handler", typeof editCommand.run === "function")
 
-  const slashNames = captured.commands.map((item) => item.slashName)
+  const slashNames = captured.commands.map((item) => item.slash?.name)
   check(
     "no command is named after the old plugin",
     !slashNames.some((name) => String(name).toLowerCase().includes("auto")),
@@ -207,20 +272,23 @@ console.log("\ntui: registration")
     slashNames.every((name) => String(name) === String(name).toLowerCase()),
     JSON.stringify(slashNames),
   )
-  const aliasNames = captured.commands.flatMap((item) => item.slashAliases ?? [])
+  const aliasNames = captured.commands.flatMap((item) => item.slash?.aliases ?? [])
   check(
     "every slash alias is lowercase",
     aliasNames.every((name) => String(name) === String(name).toLowerCase()),
     JSON.stringify(aliasNames),
   )
 
-  equal("subscribes to session.idle", captured.events[0]?.type, "session.idle")
+  check(
+    "subscribes to v2 session lifecycle events",
+    (captured.subscribeSpec?.types ?? []).includes("session.execution.succeeded"),
+  )
   check(
     "logs a tui-ready line so installs are verifiable",
-    captured.logs.some((entry) => String(entry?.body?.message).includes("tui ready")),
+    captured.logs.some((entry) => String(entry?.message).includes("tui ready")),
   )
 
-  const off = textOf(slotPlugin.slots.app_bottom())
+  const off = renderSlot(captured)
   check("indicator is branded", off.includes("EasyContinue"), off)
   check("indicator shows the off state", off.includes("OFF"), off)
   check("indicator advertises the slash command", off.includes("/easycontinue"), off)
@@ -232,7 +300,7 @@ console.log("\ntui: registration")
   equal("toast variant", captured.toasts[0].variant, "success")
   check("toast names the file", String(captured.toasts[0].message).includes("easycontinue.json"))
 
-  const on = textOf(slotPlugin.slots.app_bottom())
+  const on = renderSlot(captured)
   check("indicator flips to on", on.includes("EasyContinue") && on.includes("ON"), on)
   check("indicator shows the active settings", on.includes("continue"), on)
 
@@ -240,7 +308,8 @@ console.log("\ntui: registration")
   await settle()
   equal("toggle off persisted", readEnabled(), false)
   equal("second toast", captured.toasts[1].variant, "warning")
-  check("indicator flips back off", textOf(slotPlugin.slots.app_bottom()).includes("OFF"))
+  check("indicator flips back off", renderSlot(captured).includes("OFF"))
+  await dispose()
 }
 
 console.log("\ntui: indicator contents")
@@ -248,27 +317,23 @@ console.log("\ntui: indicator contents")
   const message = "Continue. Do not stop until all open tasks are complete."
   setConfig({ enabled: true, max_consecutive: 5, message })
   const { api, captured } = makeApi({
-    transcript: [
-      { id: "u1", role: "user" },
-      { id: "a1", role: "assistant" },
-      { id: "u2", role: "user" },
-      { id: "a2", role: "assistant" },
+    messages: [
+      { id: "u1", type: "user", text: "please start" },
+      { id: "a1", type: "assistant", content: [{ type: "text", text: "working" }] },
+      { id: "u2", type: "user", text: message },
+      { id: "a2", type: "assistant", content: [{ type: "text", text: "still working" }] },
     ],
-    parts: {
-      u1: [{ type: "text", text: "please start" }],
-      a1: [{ type: "text", text: "working" }],
-      u2: [{ type: "text", text: message }],
-      a2: [{ type: "text", text: "still working" }],
-    },
   })
-  await plugin.tui(api)
-  const line = textOf(captured.slots[0].slots.app_bottom())
+  const dispose = await plugin.setup(api)
+  await settle() // the usage count is fetched asynchronously
+  const line = renderSlot(captured)
 
   check("the message is truncated to fit", line.includes("Continue. Do n…"), line)
   check("the rest of the message is not shown", !line.includes("all open tasks"), line)
   // A restart starts a new burst, so the continuation already in the transcript is ignored.
   check("a restart resets the budget", line.includes("5/5 left"), line)
   check("the cooldown is still shown", line.includes("10s"), line)
+  await dispose()
 }
 
 console.log("\ntui: indicator counts continuations after the restart baseline")
@@ -276,71 +341,74 @@ console.log("\ntui: indicator counts continuations after the restart baseline")
   const message = "Continue. Do not stop until all open tasks are complete."
   setConfig({ enabled: true, max_consecutive: 5, message })
   const transcript = [
-    { id: "u1", role: "user" },
-    { id: "a1", role: "assistant" },
-    { id: "u2", role: "user" },
-    { id: "a2", role: "assistant" },
+    { id: "u1", type: "user", text: "please start" },
+    { id: "a1", type: "assistant", content: [{ type: "text", text: "working" }] },
+    { id: "u2", type: "user", text: message },
+    { id: "a2", type: "assistant", content: [{ type: "text", text: "still working" }] },
   ]
-  const parts = {
-    u1: [{ type: "text", text: "please start" }],
-    a1: [{ type: "text", text: "working" }],
-    u2: [{ type: "text", text: message }],
-    a2: [{ type: "text", text: "still working" }],
-  }
-  const { api, captured } = makeApi({ transcript, parts })
-  await plugin.tui(api)
-  const slotPlugin = captured.slots[0]
+  const { api, captured, events } = makeApi({ messages: transcript })
+  const dispose = await plugin.setup(api)
+  await settle()
 
-  const first = textOf(slotPlugin.slots.app_bottom())
+  const first = renderSlot(captured)
   check("the restart baseline ignores the old continuation", first.includes("5/5 left"), first)
 
-  transcript.push({ id: "u3", role: "user" }, { id: "a3", role: "assistant" })
-  parts.u3 = [{ type: "text", text: message }]
-  parts.a3 = [{ type: "text", text: "still working" }]
-  const second = textOf(slotPlugin.slots.app_bottom())
+  transcript.push(
+    { id: "u3", type: "user", text: message },
+    { id: "a3", type: "assistant", content: [{ type: "text", text: "still working" }] },
+  )
+  events.push({ type: "session.execution.succeeded", data: { sessionID: "ses_1" } })
+  await settle()
+
+  const second = renderSlot(captured)
   check("a continuation after the baseline counts", second.includes("4/5 left"), second)
+  await dispose()
 }
 
 console.log("\ntui: indicator falls back to the cap with no current session")
 {
   setConfig({ enabled: true, max_consecutive: 5 })
-  const { api, captured } = makeApi({ route: { name: "home" } })
-  await plugin.tui(api)
-  const line = textOf(captured.slots[0].slots.app_bottom())
+  const { api, captured } = makeApi({ route: { type: "home" } })
+  const dispose = await plugin.setup(api)
+  await settle()
+  const line = renderSlot(captured)
 
   check("shows the configured cap", line.includes("5 max"), line)
   check("does not invent a remaining count", !line.includes("left"), line)
+  await dispose()
 }
 
 console.log("\ntui: kick-on-enable")
 {
   setConfig({ enabled: false })
   const { api, captured } = makeApi({ messages: turn })
-  await plugin.tui(api)
+  const dispose = await plugin.setup(api)
   toggleCommand(captured).run()
   await settle()
   equal("kicks the idle session once", captured.prompts.length, 1)
-  equal("kick uses the configured text", captured.prompts[0]?.body?.parts?.[0]?.text, "continue")
-  equal("kick uses the session id path shape", captured.prompts[0]?.path?.id, "ses_1")
-  equal("kick carries the agent forward", captured.prompts[0]?.body?.agent, "build")
+  equal("kick uses the configured text", captured.prompts[0]?.prompt?.text, "continue")
+  equal("kick targets the current session", captured.prompts[0]?.sessionID, "ses_1")
+  await dispose()
 }
 
 console.log("\ntui: kick is skipped when it should not fire")
 {
   setConfig({ enabled: false })
-  const busy = makeApi({ messages: turn, status: { ses_1: { type: "busy" } } })
-  await plugin.tui(busy.api)
-  busy.captured.commands.length && toggleCommand(busy.captured).run()
+  const busy = makeApi({ messages: turn, statuses: { ses_1: "running" } })
+  const disposeBusy = await plugin.setup(busy.api)
+  toggleCommand(busy.captured).run()
   await settle()
   equal("no kick while the session is busy", busy.captured.prompts.length, 0)
   equal("but the toggle still persisted", readEnabled(), true)
+  await disposeBusy()
 
   setConfig({ enabled: false })
-  const home = makeApi({ messages: turn, route: { name: "home" } })
-  await plugin.tui(home.api)
-  home.captured.commands.length && toggleCommand(home.captured).run()
+  const home = makeApi({ messages: turn, route: { type: "home" } })
+  const disposeHome = await plugin.setup(home.api)
+  toggleCommand(home.captured).run()
   await settle()
   equal("no kick from the home screen", home.captured.prompts.length, 0)
+  await disposeHome()
 }
 
 console.log("\ntui: re-enabling resets the burst counter")
@@ -348,27 +416,29 @@ console.log("\ntui: re-enabling resets the burst counter")
   setConfig({ enabled: false, max_consecutive: 1 })
   const exhausted = makeApi({
     messages: [
-      { info: { id: "u1", role: "user" }, parts: [{ type: "text", text: "continue" }] },
-      { info: { id: "a1", role: "assistant" }, parts: [{ type: "text", text: "done" }] },
+      { id: "u1", type: "user", text: "continue" },
+      { id: "a1", type: "assistant", content: [{ type: "text", text: "done" }] },
     ],
   })
-  await plugin.tui(exhausted.api)
-  exhausted.captured.commands.length && toggleCommand(exhausted.captured).run()
+  const dispose = await plugin.setup(exhausted.api)
+  toggleCommand(exhausted.captured).run()
   await settle()
   equal("re-enabling kicks past the old max_consecutive", exhausted.captured.prompts.length, 1)
+  await dispose()
 }
 
-console.log("\ntui: external edits are picked up on session.idle")
+console.log("\ntui: external edits are picked up through the event stream")
 {
   setConfig({ enabled: false })
-  const { api, captured } = makeApi()
-  await plugin.tui(api)
-  const slotPlugin = captured.slots[0]
-  check("starts off", textOf(slotPlugin.slots.app_bottom()).includes("OFF"))
+  const { api, captured, events } = makeApi()
+  const dispose = await plugin.setup(api)
+  check("starts off", renderSlot(captured).includes("OFF"))
 
   setConfig({ enabled: true })
-  captured.events[0].handler()
-  check("picks up the external change", textOf(slotPlugin.slots.app_bottom()).includes("ON"))
+  events.push({ type: "session.execution.succeeded", data: { sessionID: "ses_1" } })
+  await settle()
+  check("picks up the external change", renderSlot(captured).includes("ON"))
+  await dispose()
 }
 
 /* ----------------------------------------------------------------- wrap up -- */

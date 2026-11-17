@@ -283,29 +283,73 @@ export function ensureConfigFile(projectDir) {
 
 /* --------------------------------------------------------------- messages -- */
 
-/** Concatenated text of a message's text parts. */
-export function messageText(message) {
-  const parts = Array.isArray(message?.parts) ? message.parts : []
-  return parts
+/**
+ * Transcript entries come in two shapes depending on the opencode generation:
+ *   - v1 (<= 1.x): `{ info: { id, role, agent, model, error }, parts: [...] }`
+ *   - v2 (>= 2.x): `{ id, type: "user" | "assistant" | ..., text, agent, model, error, content }`
+ * Every helper below normalizes through `messageEntry` so both shapes work.
+ */
+
+/** Concatenated text out of a v1 parts array. */
+function joinParts(parts) {
+  return (Array.isArray(parts) ? parts : [])
     .filter((part) => part?.type === "text" && typeof part.text === "string")
     .map((part) => part.text)
     .join("")
-    .trim()
+}
+
+/** Concatenated text out of a v2 assistant content array. */
+function joinContent(content) {
+  return (Array.isArray(content) ? content : [])
+    .filter((item) => item?.type === "text" && typeof item.text === "string")
+    .map((item) => item.text)
+    .join("")
+}
+
+/**
+ * Normalize one transcript entry into `{ id, role, text, agent, model, error }`.
+ * Returns null for anything unusable.
+ */
+export function messageEntry(entry) {
+  if (!entry || typeof entry !== "object") return null
+  const info = entry.info ?? entry
+
+  const role =
+    typeof info.role === "string" ? info.role : typeof info.type === "string" ? info.type : undefined
+  const id = typeof info.id === "string" ? info.id : undefined
+
+  let text
+  if (typeof info.text === "string") text = info.text
+  else if (Array.isArray(entry.parts)) text = joinParts(entry.parts)
+  else if (Array.isArray(info.parts)) text = joinParts(info.parts)
+  else if (Array.isArray(info.content)) text = joinContent(info.content)
+  else text = ""
+
+  const rawModel = typeof info.model === "object" && info.model !== null ? info.model : undefined
+  const providerID = rawModel?.providerID ?? info.providerID
+  const modelID = rawModel?.modelID ?? rawModel?.id ?? info.modelID
+
+  return {
+    id,
+    role,
+    text: text.trim(),
+    agent: typeof info.agent === "string" ? info.agent : undefined,
+    model: providerID && modelID ? { providerID, modelID } : undefined,
+    error: info.error,
+  }
+}
+
+/** Concatenated display text of a message in either transcript shape. */
+export function messageText(message) {
+  return messageEntry(message)?.text ?? ""
 }
 
 /** Newest assistant message plus the agent/model that produced it. */
 export function findLastAssistant(messages) {
   for (let i = messages.length - 1; i >= 0; i--) {
-    const info = messages[i]?.info
-    if (info?.role !== "assistant") continue
-    const providerID = info.model?.providerID ?? info.providerID
-    const modelID = info.model?.modelID ?? info.modelID
-    return {
-      id: info.id,
-      agent: info.agent,
-      model: providerID && modelID ? { providerID, modelID } : undefined,
-      error: info.error,
-    }
+    const entry = messageEntry(messages[i])
+    if (!entry || entry.role !== "assistant") continue
+    return { id: entry.id, agent: entry.agent, model: entry.model, error: entry.error }
   }
   return null
 }
@@ -313,8 +357,8 @@ export function findLastAssistant(messages) {
 /** Agent of the newest user message (fallback when the assistant entry has none). */
 export function findLastUserAgent(messages) {
   for (let i = messages.length - 1; i >= 0; i--) {
-    const info = messages[i]?.info
-    if (info?.role === "user" && info.agent) return info.agent
+    const entry = messageEntry(messages[i])
+    if (entry?.role === "user" && entry.agent) return entry.agent
   }
   return null
 }
@@ -322,7 +366,7 @@ export function findLastUserAgent(messages) {
 /** Newest message id in the transcript, or undefined when there is none. */
 export function newestMessageID(messages) {
   for (let i = messages.length - 1; i >= 0; i--) {
-    const id = messages[i]?.info?.id
+    const id = messageEntry(messages[i])?.id
     if (typeof id === "string" && id) return id
   }
   return undefined
@@ -342,20 +386,32 @@ export function countTrailingContinues(messages, continueText, baselineMessageID
   const wanted = continueText.trim().toLowerCase()
   let count = 0
   for (let i = messages.length - 1; i >= 0; i--) {
-    const info = messages[i]?.info
-    if (baselineMessageID && info?.id === baselineMessageID) break
-    if (info?.role !== "user") continue
-    if (messageText(messages[i]).toLowerCase() !== wanted) break
+    const entry = messageEntry(messages[i])
+    if (baselineMessageID && entry?.id === baselineMessageID) break
+    if (entry?.role !== "user") continue
+    if (entry.text.toLowerCase() !== wanted) break
     count++
   }
   return count
 }
 
-/** A session is idle when the server reports no status, or an explicit `idle`. */
+/** A session is idle when the v1 status map holds no status, or an explicit `idle`. */
 export function isIdleStatus(statusMap, sessionID) {
   const status = statusMap?.[sessionID]
   if (!status) return true
   return status.type === "idle"
+}
+
+/**
+ * True when a v2 session info (session.list entry or session.get result) shows the session
+ * running: `time.busy` was stamped after `time.idle`. A session that never ran has neither.
+ */
+export function sessionIsBusy(info) {
+  const busy = info?.time?.busy
+  const idle = info?.time?.idle
+  if (typeof busy !== "number") return false
+  if (typeof idle !== "number") return true
+  return busy > idle
 }
 
 /** Cooldown before the next injection, growing with `backoff_multiplier`. */

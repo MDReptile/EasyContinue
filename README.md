@@ -3,6 +3,9 @@
 An [opencode](https://opencode.ai) plugin that automatically sends a continuation prompt when an
 agent session goes idle, so long multi-step tasks keep moving without you retyping `continue`.
 
+**Requires opencode 2.x** (the plugin uses the 2.x `{ id, setup }` plugin contract; opencode 1.x
+builds are not supported).
+
 It is a rewrite of [`hjzccc/opencode-auto-continue`](https://github.com/hjzccc/opencode-auto-continue)
 with a slash command, a live status line, transcript-derived counters, optional exponential
 backoff, subagent skipping, and an abort guard.
@@ -11,18 +14,18 @@ backoff, subagent skipping, and an abort guard.
 
 ### Continuation engine
 
-- Sends a configurable message on `session.idle`.
-- Uses the agent and model of the last assistant turn, so context continuity is preserved.
-- Prefers `promptAsync` when the runtime exposes it, falling back to `prompt`.
-- Re-reads the config on every idle, so a toggle or a hand edit applies immediately.
-- Understands both opencode event shapes: v1 events carry `properties`, v2 events carry `data`.
+- Sends a configurable message when a session execution finishes (`session.execution.succeeded`
+  / `.failed` on the 2.x event bus).
+- 2.x sessions keep their own agent and model, so a continuation is just the text.
+- Re-reads the config on every completion, so a toggle or a hand edit applies immediately.
+- Already-idle sessions are picked up at startup from the session list's busy/idle timestamps.
 
 ### Safety guards
 
 - `max_consecutive` caps a burst of continuations; `0` means unlimited.
 - The same assistant turn is never continued twice.
-- **Escape/abort is respected.** A turn aborted with `MessageAbortedError` is never continued, so
-  an explicit interruption is not overridden by a `continue`.
+- **Escape/abort is respected.** An aborted turn (`session.execution.interrupted`) suppresses the
+  next automatic continuation, so an explicit interruption is not overridden by a `continue`.
 - A real message from you cancels any deferred continuation and resets the cooldown and backoff.
 - Restarting opencode or switching EasyContinue back on starts a new burst, so `max_consecutive`
   no longer counts continuations from before the restart or the re-enable.
@@ -36,8 +39,8 @@ backoff, subagent skipping, and an abort guard.
 
 - `/easycontinue` (aliases `/ec`, `/auto-continue`, `/autocontinue`, `/ac`) toggles it.
 - `/editeasycontinueconfig` (alias `/ecconfig`) opens the config file in your OS editor.
-- A live status line in opencode's `app_bottom` slot shows the state, the message, the remaining
-  budget, and the cooldown.
+- A live status indicator appended to opencode's `prompt.footer.status` slot shows the state,
+  the message, the remaining budget, and the cooldown.
 - Turning it on while the current session is already idle kicks the session once immediately.
 
 ### Configuration
@@ -51,10 +54,11 @@ backoff, subagent skipping, and an abort guard.
 ### Installer
 
 - Copies the plugin to `<config>/plugins/easy-continue`.
-- Registers it in **both** `opencode.json` (server half) and `tui.json` (TUI half).
+- Registers it in **both** `opencode.json` (server half) and `cli.json` (TUI half).
+- Carries your old `tui.json` settings into `cli.json` when opencode has not migrated them.
 - Removes the legacy `opencode-auto-continue` plugin unless `--keep-legacy` is passed.
 - Migrates `auto-continue.json` to `easycontinue.json`.
-- Tolerates a UTF-8 BOM and JSONC comments in `opencode.json`.
+- Tolerates a UTF-8 BOM and JSONC comments in the config files.
 - Writes `.bak` backups before touching either config file.
 - Supports `--dry-run`.
 
@@ -82,29 +86,30 @@ config files:
 ```
 
 ```jsonc
-// <config>/tui.json        -> the TUI half (slash command + status line)
-{ "$schema": "https://opencode.ai/tui.json", "plugin": ["./plugins/easy-continue"] }
+// <config>/cli.json        -> the TUI half (slash command + status indicator)
+{ "$schema": "https://opencode.ai/v2/cli.json", "plugins": ["./plugins/easy-continue"] }
 ```
 
-Both are required. opencode's server runtime reads plugins from `opencode.json`, but the TUI
-runtime reads them from `tui.json` (`ConfigPaths.fileInDirectory(config, "tui")`). Listing the
-plugin only in `opencode.json` loads the engine but silently omits the command and the indicator.
+Both are required. opencode's server runtime reads plugins from `opencode.json`, but the 2.x CLI/TUI
+runtime reads them from `cli.json` (the `plugins` key; the older `tui.json` was folded into
+`cli.json` by opencode's own migration). Listing the plugin only in `opencode.json` loads the
+engine but silently omits the command and the indicator.
 
 `.bak` copies are written before either file is touched. Preview with
 `npm run install:local -- --dry-run`.
 
 ### The original plugin is removed for you
 
-`opencode-auto-continue` injects the same message on the same `session.idle` event, so leaving it
-enabled would double every continuation. The installer detects it in your `plugin` array and
+`opencode-auto-continue` injects the same message on the same completion event, so leaving it
+enabled would double every continuation. The installer detects it in your plugin arrays and
 removes it:
 
 ```
 opencode.json   added "./plugins/easy-continue"
 opencode.json   removed legacy plugin "opencode-auto-continue"
 opencode.json   wrote ~/.config/opencode/opencode.json
-tui.json        added "./plugins/easy-continue"
-tui.json        wrote ~/.config/opencode/tui.json
+cli.json        added "./plugins/easy-continue"
+cli.json        wrote ~/.config/opencode/cli.json
 ```
 
 Unrelated plugins and other config keys are left alone. Pass `--keep-legacy` if you want to keep
@@ -120,9 +125,10 @@ EasyContinue starts enabled and the status line reads `● EasyContinue ON` on f
 
 1. Copy the repo contents into `~/.config/opencode/plugins/easy-continue/` — at minimum `src/`,
    `package.json` and `tsconfig.json` (the last supplies `jsxImportSource` for `src/tui.tsx`).
-2. Add `"./plugins/easy-continue"` to the `plugin` array in **both**
-   `~/.config/opencode/opencode.json` (server half) and `~/.config/opencode/tui.json` (TUI half),
-   and delete `"opencode-auto-continue"` from `opencode.json`.
+2. Add `"./plugins/easy-continue"` to the `plugin` array in
+   `~/.config/opencode/opencode.json` (server half) and to the `plugins` array in
+   `~/.config/opencode/cli.json` (TUI half), and delete `"opencode-auto-continue"` from
+   `opencode.json`.
 3. Restart opencode.
 
 The relative path is resolved against the config file that declares it, so it works no matter
@@ -155,11 +161,11 @@ VS Code, Notepad, and so on. If the file does not exist yet it is created first,
 of your resolved settings, so there is always something complete to edit.
 
 This is only a shortcut to the real file on disk: EasyContinue never edits it from inside the TUI.
-Changes are picked up on the next `session.idle`.
+Changes are picked up on the next session event.
 
 ### See the state
 
-A status line is rendered in opencode's `app_bottom` slot, visible on every screen:
+The indicator renders in the status area under the prompt input (`prompt.footer.status` slot):
 
 ```
   ● EasyContinue ON  Continue. Do n… · 2/5 left · 10s
@@ -178,8 +184,8 @@ A status line is rendered in opencode's `app_bottom` slot, visible on every scre
   is no session to measure.
 - `10s` is the cooldown, and `x2` appears when `backoff_multiplier` is above `1`.
 
-The line re-reads the config on every `session.idle`, so hand edits, `/easycontinue` and your own
-messages all show up without a refresh.
+The indicator re-reads the config on every session event, so hand edits, `/easycontinue` and your
+own messages all show up without a refresh.
 
 ## Configuration
 
@@ -273,20 +279,22 @@ package.json
 ```
 
 Because the two runtimes read different config files, the package is listed in both
-`opencode.json` (server) and `tui.json` (TUI) — each runtime then resolves only its own
-entrypoint from `exports`, which is why one package can supply both halves without them
-colliding.
+`opencode.json` (server, `plugin` array) and `cli.json` (TUI, `plugins` array) — each runtime then
+resolves only its own entrypoint from `exports`, which is why one package can supply both halves
+without them colliding. Each half default-exports the 2.x definition shape `{ id, setup }`.
 
-**`src/server.js`** subscribes to the `event` hook, plus `chat.message` to watch your input. On
-every `session.idle` it:
+**`src/server.js`** pumps `ctx.event.subscribe(...)` (an async iterable in 2.x) watching
+`session.execution.started/succeeded/failed/interrupted`, and registers `ctx.session.hook("prompt")`
+to watch your input. On every completion it:
 
 1. re-reads the config (so a toggle or a hand edit applies at once)
 2. skips subagent sessions when `skip_subagents` is set
-3. loads the transcript and decides via `evaluateContinue()` in `src/shared.js`
-4. re-checks that the session is still idle — the cooldown may have deferred us, and
-   `busy`/`retry` sessions are never interrupted
-5. sends the continuation with the agent and model of the last assistant turn, so context
-   continuity is preserved
+3. loads the active transcript via `session.context()` and decides via `evaluateContinue()` in
+   `src/shared.js`
+4. re-checks that the session is still idle — the cooldown may have deferred us, and a session
+   that started a new execution is never interrupted
+5. injects the continuation with `session.prompt({ sessionID, prompt: { text } })`; 2.x sessions
+   keep their own agent and model, so nothing else needs replaying
 
 Guards against runaway loops:
 
@@ -294,23 +302,29 @@ Guards against runaway loops:
   and any real user message resets the count. Restarting opencode or switching the plugin back on
   also resets the count, so a fresh burst starts with a full budget
 - the same assistant turn is never continued twice
-- **pressing Escape aborts the turn** — the assistant message carries a `MessageAbortedError`, and
-  the plugin refuses to continue it, so an explicit interruption is never overridden by a
-  `continue`
+- **pressing Escape aborts the turn** — `session.execution.interrupted` suppresses the next
+  completion, and an assistant message carrying `MessageAbortedError` is refused — so an explicit
+  interruption is never overridden by a `continue`
 - the cooldown (optionally backed off) is enforced, with a deferred re-check rather than a blind
   sleep
 - a message from **you** cancels any deferred continuation and restarts the cooldown, so a
   `continue` never lands alongside something you just sent (it also resets the backoff, since your
   message ends the current burst)
 - per-session state is dropped on `session.deleted` and swept after an hour of silence
-- both opencode event shapes are understood: v1 events carry `properties`, v2 events carry `data`
+- the startup sweep kicks sessions that were already idle before the server (re)started, using the
+  `time.busy` / `time.idle` timestamps from `session.list`
 
 **`src/tui.tsx`** registers `/easycontinue` and `/editeasycontinueconfig` through
-`api.keymap.registerLayer`, and renders the indicator into the `app_bottom` host slot. When you
-switch EasyContinue on while the current session is already idle, it kicks the session once using
-the same decision function, so the feature feels immediate. The config command is just a shortcut:
-it resolves the write-target file, seeds it with the resolved settings if missing, and hands it to
-your OS.
+`api.keymap.layer(...)` — a factory returning `{ mode: "global", commands: [...] }`, where each
+command carries `slash: { name, aliases }` and `palette: true`. The `mode: "global"` matters: a
+modeless layer defaults to the `base` mode, which is only active while nothing else has pushed a
+keymap mode (dialogs, menus, the composer, and the slash-completion popup all push one), and an
+inactive layer means the popup finds no match and swallows Enter, making slash input look dead.
+The indicator is rendered by claiming the `prompt.footer.status` slot with `api.ui.slot(...)`.
+When you switch EasyContinue on while the current session is already idle, it kicks the session
+once using the same decision function, so the feature feels immediate. The config command is just
+a shortcut: it resolves the write-target file, seeds it with the resolved settings if missing, and
+hands it to your OS.
 
 **`src/shared.js`** holds the config reader/writer and the pure decision logic used by both
 halves, which is what keeps them in agreement without any IPC.
@@ -355,18 +369,27 @@ grep -a 'easy-continue\|server ready\|tui ready' ~/.local/share/opencode/log/ope
 On Windows the log is at `C:\Users\<you>\.local\share\opencode\log\opencode.log`.
 
 - `server ready (enabled=…)` → the engine loaded (listed in `opencode.json`).
-- `tui ready: /easycontinue registered, app_bottom slot mounted` → the command and indicator
-  loaded (listed in `tui.json`).
+- `tui ready: /easycontinue registered, prompt.footer.status slot mounted` → the command and
+  indicator loaded (listed in `cli.json`).
 
-If you only see `server ready`, the plugin is missing from `tui.json`. Re-run the installer.
+If you only see `server ready`, the plugin is missing from `cli.json` (its key is `plugins`,
+plural). Re-run the installer.
 
 **The command does not appear.** Restart opencode after installing — plugins load at startup.
-Check that `./plugins/easy-continue` is in the `plugin` array of **`tui.json`** (not just
-`opencode.json`).
+Check that `./plugins/easy-continue` is in the `plugins` array of **`cli.json`** (not just the
+`plugin` array of `opencode.json`).
 
-**The status line is missing.** The `app_bottom` slot renders between the session view and the
-bottom bar, so it needs one free row; try resizing or scrolling. The command still works without
-the indicator.
+**Typing `/easycontinue` does nothing — no toast, no error.** That is the signature of the
+command not being *reachable* in the TUI keymap: the slash-completion popup opens, finds no
+match, and eats Enter. Both causes are plugin-authoring bugs the current version fixes — the
+layer must be registered with `mode: "global"`, and command IDs must be unique (another plugin
+registering `easy-continue.toggle` shadows the real command). If you hit this, check for a
+second plugin registering the same IDs, and make sure you are on a build that registers the
+layer in global mode. You can confirm reachability from any other TUI plugin with
+`api.keymap.commands()`.
+
+**The status indicator is missing.** It renders inside the status row of the prompt footer; an
+extremely narrow terminal can squeeze it out. The command still works without the indicator.
 
 **It continues too often.** Lower `max_consecutive`, raise `cooldown_ms`, or set
 `backoff_multiplier` to `2`.
@@ -376,9 +399,9 @@ turns by writing `continue` itself, or you keep typing it by hand, the count loo
 it is — change `message` to something distinctive like `"keep going"`. Restarting opencode or
 toggling EasyContinue off and on starts a new burst with a full budget.
 
-**It continued after I pressed Escape.** This should not happen: the plugin checks the last
-assistant message for `MessageAbortedError` and also suppresses the idle that follows a
-`session.error` abort. If you see it, check that the server half is actually loaded
+**It continued after I pressed Escape.** This should not happen: the plugin suppresses the
+completion that follows a `session.execution.interrupted` event, and also checks the last assistant
+message for `MessageAbortedError`. If you see it, check that the server half is actually loaded
 (`server ready` in the log) and that you are on a build that includes the abort guard.
 
 **The installer says it cannot parse `opencode.json`.** Older builds used `JSON.parse` directly

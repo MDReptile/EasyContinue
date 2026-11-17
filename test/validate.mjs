@@ -6,8 +6,8 @@
  * Covers:
  *   1. the pure helpers in src/shared.js
  *   2. the auto-continue engine in src/server.js, driven through a mock opencode client
- *   3. the plugin module shape opencode's loader demands
- *      (see packages/opencode/src/plugin/shared.ts -> readV1Plugin / resolvePluginId)
+ *   3. the plugin module shape opencode 2.x demands
+ *      (default export `{ id, setup }`; the v1 `{ id, server }` / `{ id, tui }` shape is rejected)
  */
 import { spawnSync } from "node:child_process"
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
@@ -29,8 +29,10 @@ import {
   isIdleStatus,
   isLegacyConfigPath,
   loadConfig,
+  messageEntry,
   newestMessageID,
   normalizeConfig,
+  sessionIsBusy,
   setEnabled,
   stripJsonComments,
   truncate,
@@ -270,6 +272,50 @@ equal(
 equal("newestMessageID returns the tail id", newestMessageID([user("u1", "hi"), assistant("a1")]), "a1")
 equal("newestMessageID is undefined for an empty transcript", newestMessageID([]), undefined)
 
+// 2.x transcripts are flat session messages, not {info, parts} pairs.
+const v2user = (id, text, agent) => ({ id, type: "user", text, time: { created: 1 }, ...(agent ? { agent } : {}) })
+const v2assistant = (id, agent) => ({
+  id,
+  type: "assistant",
+  agent,
+  model: { id: "m", providerID: "local" },
+  content: [{ type: "text", text: "done" }],
+  time: { created: 2 },
+})
+
+equal(
+  "counts trailing continues in the v2 shape",
+  countTrailingContinues([v2user("u1", "continue"), v2assistant("a1"), v2user("u2", "continue"), v2assistant("a2")], "continue"),
+  2,
+)
+equal("newestMessageID reads the v2 tail id", newestMessageID([v2user("u1", "hi"), v2assistant("a1")]), "a1")
+equal("messageEntry normalises a v2 assistant", JSON.stringify(messageEntry(v2assistant("a1", "build"))), JSON.stringify({
+  id: "a1",
+  role: "assistant",
+  text: "done",
+  agent: "build",
+  model: { providerID: "local", modelID: "m" },
+  error: undefined,
+}))
+equal(
+  "evaluateContinue accepts a v2 transcript",
+  evaluateContinue([v2user("u1", "hi"), v2assistant("a1", "build")], normalizeConfig({ enabled: true })).ok,
+  true,
+)
+equal(
+  "an aborted v2 assistant turn is refused",
+  evaluateContinue(
+    [{ id: "a1", type: "assistant", content: [], error: { name: "MessageAbortedError", data: { message: "aborted" } } }],
+    normalizeConfig({ enabled: true }),
+  ).reason,
+  "aborted",
+)
+
+equal("a busy v2 session (busy after idle) is busy", sessionIsBusy({ time: { busy: 200, idle: 100 } }), true)
+equal("an idle v2 session is not busy", sessionIsBusy({ time: { busy: 100, idle: 200 } }), false)
+equal("a never-ran v2 session is not busy", sessionIsBusy({ time: {} }), false)
+equal("a v2 session with no timestamps is not busy", sessionIsBusy({}), false)
+
 equal("missing status means idle", isIdleStatus({}, "ses_1"), true)
 equal("explicit idle means idle", isIdleStatus({ ses_1: { type: "idle" } }, "ses_1"), true)
 equal("busy is not idle", isIdleStatus({ ses_1: { type: "busy" } }, "ses_1"), false)
@@ -361,177 +407,254 @@ equal(
 
 /* ------------------------------------------------------- server entrypoint -- */
 
-group("server: module shape (opencode readV1Plugin contract)")
+group("server: module shape (opencode 2.x default-definition contract)")
 const serverPlugin = (await import("../src/server.js")).default
 check("default export is an object", typeof serverPlugin === "object" && serverPlugin !== null)
 check("exports a non-empty string id", typeof serverPlugin.id === "string" && serverPlugin.id.length > 0, serverPlugin.id)
-check("exports server() as a function", typeof serverPlugin.server === "function")
-check("does not also export tui()", serverPlugin.tui === undefined)
+check("exports setup() as a function", typeof serverPlugin.setup === "function")
+check("does not carry the v1 server()/tui() keys", serverPlugin.server === undefined && serverPlugin.tui === undefined)
 
 group("server: engine behaviour")
 
-function makeCtx(options = {}) {
-  const sent = []
-  const logs = []
-  const state = { messages: options.messages ?? [], status: options.status ?? {}, parentID: options.parentID }
-  const ctx = {
-    directory: options.directory ?? projectDir,
-    client: {
-      session: {
-        messages: async () => ({ data: state.messages }),
-        status: async () => ({ data: state.status }),
-        get: async () => ({ data: { id: "ses_1", parentID: state.parentID } }),
-        prompt: async (payload) => {
-          sent.push(payload)
-          return { data: { id: "msg_new" } }
-        },
-        ...(options.promptAsync ? { promptAsync: async (payload) => sent.push(payload) } : {}),
-      },
-      app: { log: async (input) => logs.push(input) },
-    },
-  }
-  return { ctx, sent, state, logs }
-}
-
-const idle = (hooks, sessionID = "ses_1") =>
-  hooks.event({ event: { type: "session.idle", properties: { sessionID } } })
-
-const say = (hooks, text, sessionID = "ses_1") =>
-  hooks["chat.message"]({ sessionID }, { parts: [{ type: "text", text }] })
-
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
+/**
+ * The 2.x `event.subscribe(...)` hands back an async iterable. This queue-backed stream lets
+ * tests push events and wait for the plugin's pump to drain them.
+ */
+function makeEvents() {
+  const queue = []
+  let waiting = null
+  let closed = false
+  const stream = {
+    [Symbol.asyncIterator]() {
+      return {
+        next() {
+          if (queue.length) return Promise.resolve({ done: false, value: queue.shift() })
+          if (closed) return Promise.resolve({ done: true, value: undefined })
+          return new Promise((resolve) => {
+            waiting = resolve
+          })
+        },
+        return() {
+          closed = true
+          const resolve = waiting
+          waiting = null
+          if (resolve) resolve({ done: true, value: undefined })
+          return Promise.resolve({ done: true, value: undefined })
+        },
+      }
+    },
+  }
+  return {
+    stream,
+    push(event) {
+      if (closed) return
+      const resolve = waiting
+      waiting = null
+      if (resolve) resolve({ done: false, value: event })
+      else queue.push(event)
+    },
+  }
+}
+
+function makeCtx(options = {}) {
+  const sent = []
+  const events = makeEvents()
+  /** captured `session.hook(name, cb)` registrations */
+  const hookCallbacks = {}
+  const state = { messages: options.messages ?? [], list: options.list ?? [], parentID: options.parentID }
+  const ctx = {
+    location: { directory: options.directory ?? projectDir },
+    event: {
+      subscribe: (spec) => {
+        ctx.subscribeSpec = spec
+        return events.stream
+      },
+    },
+    session: {
+      context: async ({ sessionID }) => state.messages,
+      get: async ({ sessionID }) => ({ id: sessionID, parentID: state.parentID, time: state.time ?? {} }),
+      list: async () => ({ data: state.list }),
+      prompt: async (payload) => {
+        sent.push(payload)
+        return { data: { messageID: "msg_new" } }
+      },
+      hook: async (name, callback) => {
+        hookCallbacks[name] = callback
+        return { dispose: async () => delete hookCallbacks[name] }
+      },
+    },
+  }
+  return { ctx, sent, state, events, hookCallbacks }
+}
+
+const pushEvent = (h, type, sessionID, extra = {}) => {
+  h.events.push({ type, data: { sessionID, ...extra } })
+  // The pump starts fire-and-forget; give it a beat to drain the event.
+  return sleep(30)
+}
+
+const idle = (h, sessionID = "ses_1") => pushEvent(h, "session.execution.succeeded", sessionID)
+const interrupted = (h, sessionID = "ses_1") => pushEvent(h, "session.execution.interrupted", sessionID)
+
+const say = async (h, text, sessionID = "ses_1") => {
+  await h.hookCallbacks.prompt?.({ sessionID, messageID: "m_user", prompt: { text } })
+}
+
 const turn1 = [user("u1", "do the thing"), assistant("a1")]
+const turn1v2 = [v2user("u1", "do the thing", "build"), v2assistant("a1", "build")]
 
 clearConfigs()
 writeJson(globalConfigFile, { enabled: false })
 {
-  const { ctx, sent, logs } = makeCtx({ messages: turn1 })
-  const hooks = await serverPlugin.server(ctx)
+  const h = makeCtx({ messages: turn1 })
+  const lines = []
+  const originalInfo = console.info
+  console.info = (message) => lines.push(String(message))
+  const dispose = await serverPlugin.setup(h.ctx)
+  console.info = originalInfo
   check(
     "logs a startup line so installs are verifiable",
-    logs.some((entry) => String(entry?.body?.message).includes("server ready")),
+    lines.some((line) => line.includes("server ready")),
   )
-  await idle(hooks)
-  equal("does nothing while disabled", sent.length, 0)
-  await hooks.dispose()
+  await idle(h)
+  equal("does nothing while disabled", h.sent.length, 0)
+  await dispose()
 }
 
 clearConfigs()
 writeJson(globalConfigFile, { enabled: true, log: false })
 {
-  const { ctx, sent } = makeCtx({ messages: turn1 })
-  const hooks = await serverPlugin.server(ctx)
-  await idle(hooks)
-  equal("injects one continuation", sent.length, 1)
-  equal("injects the configured text", sent[0]?.body?.parts?.[0]?.text, "continue")
-  equal("scopes the request to the project", sent[0]?.query?.directory, projectDir)
-  equal("targets the idle session", sent[0]?.path?.id, "ses_1")
+  const h = makeCtx({ messages: turn1 })
+  const dispose = await serverPlugin.setup(h.ctx)
+  check(
+    "subscribes to the v2 execution lifecycle",
+    (h.ctx.subscribeSpec?.types ?? []).includes("session.execution.succeeded"),
+  )
+  check("registers the prompt hook", typeof h.hookCallbacks.prompt === "function")
+  await idle(h)
+  equal("injects one continuation", h.sent.length, 1)
+  equal("injects the configured text", h.sent[0]?.prompt?.text, "continue")
+  equal("targets the idle session", h.sent[0]?.sessionID, "ses_1")
 
   // Same assistant turn again -> the guard must hold.
-  await idle(hooks)
-  equal("does not repeat for the same assistant turn", sent.length, 1)
-  await hooks.dispose()
+  await idle(h)
+  equal("does not repeat for the same assistant turn", h.sent.length, 1)
+  await dispose()
 }
 
 clearConfigs()
 writeJson(globalConfigFile, { enabled: true, log: false, cooldown_ms: 60000 })
 {
-  const { ctx, sent, state } = makeCtx({ messages: turn1 })
-  const hooks = await serverPlugin.server(ctx)
-  await idle(hooks)
-  equal("first injection is immediate", sent.length, 1)
+  const h = makeCtx({ messages: turn1v2 })
+  const dispose = await serverPlugin.setup(h.ctx)
+  await idle(h)
+  equal("injects against a v2-shaped transcript", h.sent.length, 1)
+  equal("injects the configured text", h.sent[0]?.prompt?.text, "continue")
+  await dispose()
+}
 
-  state.messages = [user("u1", "do the thing"), assistant("a1"), user("u2", "continue"), assistant("a2")]
-  await idle(hooks)
-  equal("second injection is deferred by the cooldown", sent.length, 1)
-  await hooks.dispose()
+clearConfigs()
+writeJson(globalConfigFile, { enabled: true, log: false, cooldown_ms: 60000 })
+{
+  const h = makeCtx({ messages: turn1 })
+  const dispose = await serverPlugin.setup(h.ctx)
+  await idle(h)
+  equal("first injection is immediate", h.sent.length, 1)
+
+  h.state.messages = [user("u1", "do the thing"), assistant("a1"), user("u2", "continue"), assistant("a2")]
+  await idle(h)
+  equal("second injection is deferred by the cooldown", h.sent.length, 1)
+  await dispose()
 }
 
 clearConfigs()
 writeJson(globalConfigFile, { enabled: true, log: false, max_consecutive: 1 })
 {
-  const messages = [user("u1", "do the thing"), assistant("a1")]
-  const { ctx, sent, state } = makeCtx({ messages })
-  const hooks = await serverPlugin.server(ctx)
-  await idle(hooks)
-  equal("first continuation", sent.length, 1)
+  const h = makeCtx({ messages: turn1 })
+  const dispose = await serverPlugin.setup(h.ctx)
+  await idle(h)
+  equal("first continuation", h.sent.length, 1)
 
   // The transcript now holds one continuation; max_consecutive is 1, so the next idle stops.
-  state.messages = [user("u1", "do the thing"), assistant("a1"), user("u2", "continue"), assistant("a2")]
-  await idle(hooks)
-  equal("respects max_consecutive", sent.length, 1)
-  await hooks.dispose()
+  h.state.messages = [user("u1", "do the thing"), assistant("a1"), user("u2", "continue"), assistant("a2")]
+  await idle(h)
+  equal("respects max_consecutive", h.sent.length, 1)
+  await dispose()
 }
 
 clearConfigs()
 writeJson(globalConfigFile, { enabled: true, log: false })
 {
-  const { ctx, sent } = makeCtx({ messages: turn1, status: { ses_1: { type: "busy" } } })
-  const hooks = await serverPlugin.server(ctx)
-  await idle(hooks)
-  equal("never injects into a busy session", sent.length, 0)
-  await hooks.dispose()
+  // The 2.x engine reads busy state from the session list's busy/idle timestamps at startup;
+  // a still-running session must never be kicked.
+  const h = makeCtx({
+    messages: turn1,
+    list: [{ id: "ses_1", location: { directory: projectDir }, time: { busy: 200, idle: 100 } }],
+  })
+  const dispose = await serverPlugin.setup(h.ctx)
+  await sleep(30)
+  equal("never kicks a busy session", h.sent.length, 0)
+  await dispose()
 }
 
 clearConfigs()
 writeJson(globalConfigFile, { enabled: true, log: false, skip_subagents: true })
 {
-  const { ctx, sent } = makeCtx({ messages: turn1, parentID: "ses_parent" })
-  const hooks = await serverPlugin.server(ctx)
-  await idle(hooks)
-  equal("skips subagent sessions", sent.length, 0)
-  await hooks.dispose()
+  const h = makeCtx({ messages: turn1, parentID: "ses_parent" })
+  const dispose = await serverPlugin.setup(h.ctx)
+  await idle(h)
+  equal("skips subagent sessions", h.sent.length, 0)
+  await dispose()
+}
+
+clearConfigs()
+writeJson(globalConfigFile, { enabled: true, log: false, skip_subagents: true })
+{
+  const h = makeCtx({
+    messages: turn1,
+    list: [
+      { id: "ses_1", parentID: "ses_parent", location: { directory: projectDir }, time: { busy: 100, idle: 200 } },
+    ],
+  })
+  const dispose = await serverPlugin.setup(h.ctx)
+  await sleep(30)
+  equal("the startup sweep skips subagent sessions", h.sent.length, 0)
+  await dispose()
 }
 
 clearConfigs()
 writeJson(globalConfigFile, { enabled: true, log: false })
 {
-  const { ctx, sent } = makeCtx({ messages: turn1, promptAsync: true })
-  const hooks = await serverPlugin.server(ctx)
-  await idle(hooks)
-  equal("prefers promptAsync when available", sent.length, 1)
-  await hooks.dispose()
-}
-
-clearConfigs()
-writeJson(globalConfigFile, { enabled: true, log: false })
-{
-  const ctx = {
-    directory: projectDir,
-    client: {
-      session: {
-        messages: async () => {
-          throw new Error("boom")
-        },
-        status: async () => ({}),
-        get: async () => ({}),
-        prompt: async () => {
-          throw new Error("should not be called")
-        },
-      },
-      app: { log: async () => ({ data: true }) },
-    },
+  const h = makeCtx({ messages: turn1 })
+  h.ctx.session.context = async () => {
+    throw new Error("boom")
   }
-  const hooks = await serverPlugin.server(ctx)
-  await idle(hooks)
-  check("survives a failing client", true)
-  await idle(hooks, "")
+  h.ctx.session.prompt = async () => {
+    throw new Error("should not be called")
+  }
+  const dispose = await serverPlugin.setup(h.ctx)
+  await idle(h)
+  check("survives a failing session.context", h.sent.length === 0)
+  await pushEvent(h, "session.execution.succeeded", "")
   check("ignores events without a session id", true)
-  await hooks.event({ event: { type: "session.deleted", properties: { info: { id: "ses_1" } } } })
+  h.events.push({ type: "session.deleted", data: { info: { id: "ses_1" } } })
+  await sleep(30)
   check("handles session.deleted", true)
-  await hooks.dispose()
+  await dispose()
 }
 
 clearConfigs()
 writeJson(globalConfigFile, { enabled: true, log: false })
 {
-  const { ctx, sent } = makeCtx({ messages: turn1 })
-  const hooks = await serverPlugin.server(ctx)
-  await hooks.event({ event: { type: "session.error", properties: { sessionID: "ses_1" } } })
-  await hooks.event({ event: { type: "message.updated", properties: {} } })
-  equal("ignores unrelated events", sent.length, 0)
-  await hooks.dispose()
+  const h = makeCtx({ messages: turn1 })
+  const dispose = await serverPlugin.setup(h.ctx)
+  await pushEvent(h, "session.error", "ses_1")
+  await pushEvent(h, "message.updated", "ses_1")
+  await pushEvent(h, "session.step.ended", "ses_1")
+  equal("ignores unrelated (and v1-only) events", h.sent.length, 0)
+  await dispose()
 }
 
 group("server: Escape/abort does not continue")
@@ -554,35 +677,27 @@ equal(
 clearConfigs()
 writeJson(globalConfigFile, { enabled: true, log: false })
 {
-  const { ctx, sent } = makeCtx({ messages: [user("u1", "do the thing"), abortedAssistant] })
-  const hooks = await serverPlugin.server(ctx)
-  await idle(hooks)
-  equal("does not continue an aborted turn", sent.length, 0)
-  await hooks.dispose()
+  const h = makeCtx({ messages: [user("u1", "do the thing"), abortedAssistant] })
+  const dispose = await serverPlugin.setup(h.ctx)
+  await idle(h)
+  equal("does not continue an aborted turn", h.sent.length, 0)
+  await dispose()
 }
 
 clearConfigs()
 writeJson(globalConfigFile, { enabled: true, log: false, cooldown_ms: 0 })
 {
-  const { ctx, sent } = makeCtx({ messages: turn1 })
-  const hooks = await serverPlugin.server(ctx)
-  await hooks.event({
-    event: {
-      type: "session.error",
-      properties: {
-        sessionID: "ses_1",
-        error: { name: "MessageAbortedError", data: { message: "aborted" } },
-      },
-    },
-  })
-  await idle(hooks)
-  equal("session.error abort suppresses the next idle", sent.length, 0)
+  const h = makeCtx({ messages: turn1 })
+  const dispose = await serverPlugin.setup(h.ctx)
+  await interrupted(h)
+  await idle(h)
+  equal("execution.interrupted suppresses the next completion", h.sent.length, 0)
 
-  // A real user message clears the guard, so the next idle can continue normally.
-  await say(hooks, "try again")
-  await idle(hooks)
-  equal("a real user message clears the abort guard", sent.length, 1)
-  await hooks.dispose()
+  // A real user message clears the guard, so the next completion can continue normally.
+  await say(h, "try again")
+  await idle(h)
+  equal("a real user message clears the abort guard", h.sent.length, 1)
+  await dispose()
 }
 
 group("server: max_consecutive stops the loop")
@@ -595,18 +710,18 @@ writeJson(globalConfigFile, {
   cooldown_ms: 0,
 })
 {
-  const { ctx, sent, state } = makeCtx({ messages: turn1 })
-  const hooks = await serverPlugin.server(ctx)
+  const h = makeCtx({ messages: turn1 })
+  const dispose = await serverPlugin.setup(h.ctx)
 
-  await idle(hooks)
-  equal("first continuation", sent.length, 1)
-  equal("first message text", sent[0]?.body?.parts?.[0]?.text, "just say ok")
+  await idle(h)
+  equal("first continuation", h.sent.length, 1)
+  equal("first message text", h.sent[0]?.prompt?.text, "just say ok")
 
-  state.messages = [user("u1", "do the thing"), assistant("a1"), user("u2", "just say ok"), assistant("a2")]
-  await idle(hooks)
-  equal("second continuation", sent.length, 2)
+  h.state.messages = [user("u1", "do the thing"), assistant("a1"), user("u2", "just say ok"), assistant("a2")]
+  await idle(h)
+  equal("second continuation", h.sent.length, 2)
 
-  state.messages = [
+  h.state.messages = [
     user("u1", "do the thing"),
     assistant("a1"),
     user("u2", "just say ok"),
@@ -614,9 +729,9 @@ writeJson(globalConfigFile, {
     user("u3", "just say ok"),
     assistant("a3"),
   ]
-  await idle(hooks)
-  equal("no third continuation", sent.length, 2)
-  await hooks.dispose()
+  await idle(h)
+  equal("no third continuation", h.sent.length, 2)
+  await dispose()
 }
 
 group("server: a restart resets the burst counter")
@@ -639,11 +754,11 @@ writeJson(globalConfigFile, {
     user("u3", "just say ok"),
     assistant("a3"),
   ]
-  const { ctx, sent } = makeCtx({ messages })
-  const hooks = await serverPlugin.server(ctx)
-  await idle(hooks)
-  equal("a fresh server process continues again", sent.length, 1)
-  await hooks.dispose()
+  const h = makeCtx({ messages })
+  const dispose = await serverPlugin.setup(h.ctx)
+  await idle(h)
+  equal("a fresh server process continues again", h.sent.length, 1)
+  await dispose()
 }
 
 group("server: re-enabling resets the burst counter")
@@ -664,11 +779,11 @@ writeJson(globalConfigFile, {
     user("u3", "just say ok"),
     assistant("a3"),
   ]
-  const { ctx, sent } = makeCtx({ messages })
-  const hooks = await serverPlugin.server(ctx)
+  const h = makeCtx({ messages })
+  const dispose = await serverPlugin.setup(h.ctx)
 
-  await idle(hooks)
-  equal("does nothing while disabled", sent.length, 0)
+  await idle(h)
+  equal("does nothing while disabled", h.sent.length, 0)
 
   writeJson(globalConfigFile, {
     enabled: true,
@@ -677,9 +792,9 @@ writeJson(globalConfigFile, {
     message: "just say ok",
     cooldown_ms: 0,
   })
-  await idle(hooks)
-  equal("re-enabling continues again", sent.length, 1)
-  await hooks.dispose()
+  await idle(h)
+  equal("re-enabling continues again", h.sent.length, 1)
+  await dispose()
 }
 
 group("server: re-enable resets without an idle while disabled (reset_nonce)")
@@ -692,17 +807,17 @@ writeJson(globalConfigFile, {
   cooldown_ms: 0,
 })
 {
-  const { ctx, sent, state } = makeCtx({ messages: turn1 })
-  const hooks = await serverPlugin.server(ctx)
+  const h = makeCtx({ messages: turn1 })
+  const dispose = await serverPlugin.setup(h.ctx)
 
-  await idle(hooks)
-  equal("first continuation", sent.length, 1)
+  await idle(h)
+  equal("first continuation", h.sent.length, 1)
 
-  state.messages = [user("u1", "do the thing"), assistant("a1"), user("u2", "just say ok"), assistant("a2")]
-  await idle(hooks)
-  equal("second continuation", sent.length, 2)
+  h.state.messages = [user("u1", "do the thing"), assistant("a1"), user("u2", "just say ok"), assistant("a2")]
+  await idle(h)
+  equal("second continuation", h.sent.length, 2)
 
-  state.messages = [
+  h.state.messages = [
     user("u1", "do the thing"),
     assistant("a1"),
     user("u2", "just say ok"),
@@ -710,16 +825,16 @@ writeJson(globalConfigFile, {
     user("u3", "just say ok"),
     assistant("a3"),
   ]
-  await idle(hooks)
-  equal("stops at max_consecutive", sent.length, 2)
+  await idle(h)
+  equal("stops at max_consecutive", h.sent.length, 2)
 
   // Disable then re-enable with NO idle in between, so the server never observes the disabled
   // state (wasEnabled stays true). Only the bumped reset_nonce can reset the burst.
   setEnabled(projectDir, false)
   setEnabled(projectDir, true)
-  await idle(hooks)
-  equal("the bumped nonce resets the burst", sent.length, 3)
-  await hooks.dispose()
+  await idle(h)
+  equal("the bumped nonce resets the burst", h.sent.length, 3)
+  await dispose()
 }
 
 group("server: re-enable clears the already-continued guard")
@@ -732,44 +847,68 @@ writeJson(globalConfigFile, {
   cooldown_ms: 0,
 })
 {
-  const { ctx, sent, state } = makeCtx({ messages: turn1 })
-  const hooks = await serverPlugin.server(ctx)
+  const h = makeCtx({ messages: turn1 })
+  const dispose = await serverPlugin.setup(h.ctx)
 
-  await idle(hooks)
-  equal("first continuation", sent.length, 1)
+  await idle(h)
+  equal("first continuation", h.sent.length, 1)
 
   // The transcript gains the injected continue; the last assistant turn is unchanged, so a stale
   // lastAssistantMessageID would wrongly block the next continuation as already-continued.
-  state.messages = [user("u1", "do the thing"), assistant("a1"), user("u2", "just say ok")]
+  h.state.messages = [user("u1", "do the thing"), assistant("a1"), user("u2", "just say ok")]
   setEnabled(projectDir, false)
   setEnabled(projectDir, true)
-  await idle(hooks)
-  equal("re-enable continues the same turn again", sent.length, 2)
-  await hooks.dispose()
+  await idle(h)
+  equal("re-enable continues the same turn again", h.sent.length, 2)
+  await dispose()
 }
 
 group("server: startup kicks already-idle sessions")
 clearConfigs()
 writeJson(globalConfigFile, { enabled: true, log: false })
 {
-  const { ctx, sent } = makeCtx({ messages: turn1, status: { ses_1: { type: "idle" } } })
-  const hooks = await serverPlugin.server(ctx)
-  // No idle event is fired; opencode does not re-emit session.idle for an already-idle session,
-  // so the startup sweep must pick it up.
-  await sleep(50)
-  equal("kicks the already-idle session on startup", sent.length, 1)
-  await hooks.dispose()
+  const h = makeCtx({
+    messages: turn1,
+    list: [{ id: "ses_1", location: { directory: projectDir }, time: { busy: 100, idle: 200 } }],
+  })
+  const dispose = await serverPlugin.setup(h.ctx)
+  // No event is fired; opencode does not re-emit completions for an already-idle session,
+  // so the startup sweep must pick it up from the session list's busy/idle timestamps.
+  await sleep(30)
+  equal("kicks the already-idle session on startup", h.sent.length, 1)
+  await dispose()
 }
 
-group("server: v2 event shape")
 clearConfigs()
 writeJson(globalConfigFile, { enabled: true, log: false })
 {
-  const { ctx, sent } = makeCtx({ messages: turn1 })
-  const hooks = await serverPlugin.server(ctx)
-  await hooks.event({ event: { type: "session.idle", data: { sessionID: "ses_1" } } })
-  equal("handles the v2 event shape", sent.length, 1)
-  await hooks.dispose()
+  // The session list spans every project; foreign sessions must not be kicked.
+  const h = makeCtx({
+    messages: turn1,
+    list: [
+      {
+        id: "ses_other",
+        location: { directory: join(projectDir, "..", "elsewhere") },
+        time: { busy: 100, idle: 200 },
+      },
+    ],
+  })
+  const dispose = await serverPlugin.setup(h.ctx)
+  await sleep(30)
+  equal("does not kick sessions from other projects", h.sent.length, 0)
+  await dispose()
+}
+
+group("server: tolerates the legacy properties event shape")
+clearConfigs()
+writeJson(globalConfigFile, { enabled: true, log: false })
+{
+  const h = makeCtx({ messages: turn1 })
+  const dispose = await serverPlugin.setup(h.ctx)
+  h.events.push({ type: "session.execution.succeeded", properties: { sessionID: "ses_1" } })
+  await sleep(30)
+  equal("handles the properties fallback", h.sent.length, 1)
+  await dispose()
 }
 
 group("server: user input cancels a deferred continuation")
@@ -777,72 +916,71 @@ group("server: user input cancels a deferred continuation")
 const afterTurn = [user("u1", "go"), assistant("a1"), user("u2", "continue"), assistant("a2")]
 
 clearConfigs()
-writeJson(globalConfigFile, { enabled: true, log: false, cooldown_ms: 60 })
+writeJson(globalConfigFile, { enabled: true, log: false, cooldown_ms: 2000 })
 {
-  const { ctx, sent, state } = makeCtx({ messages: turn1 })
-  const hooks = await serverPlugin.server(ctx)
-  check("exposes a chat.message hook", typeof hooks["chat.message"] === "function")
+  const h = makeCtx({ messages: turn1 })
+  const dispose = await serverPlugin.setup(h.ctx)
 
-  await idle(hooks)
-  equal("first continuation is immediate", sent.length, 1)
+  await idle(h)
+  equal("first continuation is immediate", h.sent.length, 1)
 
-  state.messages = afterTurn
-  await idle(hooks)
-  equal("next continuation is deferred by the cooldown", sent.length, 1)
+  h.state.messages = afterTurn
+  await idle(h)
+  equal("next continuation is deferred by the cooldown", h.sent.length, 1)
 
   // The user types something real while our timer is still pending.
-  await say(hooks, "hold on, I want to change something")
-  await sleep(180)
+  await say(h, "hold on, I want to change something")
+  await sleep(150)
 
-  equal("a real user message cancels the pending continuation", sent.length, 1)
-  await hooks.dispose()
+  equal("a real user message cancels the pending continuation", h.sent.length, 1)
+  await dispose()
 }
 
 clearConfigs()
-writeJson(globalConfigFile, { enabled: true, log: false, cooldown_ms: 60 })
+writeJson(globalConfigFile, { enabled: true, log: false, cooldown_ms: 100 })
 {
-  const { ctx, sent, state } = makeCtx({ messages: turn1 })
-  const hooks = await serverPlugin.server(ctx)
+  const h = makeCtx({ messages: turn1 })
+  const dispose = await serverPlugin.setup(h.ctx)
 
-  await idle(hooks)
-  state.messages = afterTurn
-  await idle(hooks)
-  equal("deferred before the own-message check", sent.length, 1)
+  await idle(h)
+  h.state.messages = afterTurn
+  await idle(h)
+  equal("deferred before the own-message check", h.sent.length, 1)
 
-  // opencode delivering the message we just injected must NOT reset our own cooldown.
-  await say(hooks, "continue")
-  await sleep(180)
+  // opencode admitting the message we just injected must NOT cancel the pending continuation.
+  await say(h, "continue")
+  await sleep(300)
 
-  equal("our own injection does not cancel its own cooldown", sent.length, 2)
-  await hooks.dispose()
+  equal("our own injection does not cancel its own cooldown", h.sent.length, 2)
+  await dispose()
 }
 
 clearConfigs()
-writeJson(globalConfigFile, { enabled: true, log: false, cooldown_ms: 60 })
+writeJson(globalConfigFile, { enabled: true, log: false, cooldown_ms: 2000 })
 {
-  const { ctx, sent, state } = makeCtx({ messages: turn1 })
-  const hooks = await serverPlugin.server(ctx)
+  const h = makeCtx({ messages: turn1 })
+  const dispose = await serverPlugin.setup(h.ctx)
 
-  await idle(hooks)
-  state.messages = afterTurn
-  await idle(hooks)
-  equal("deferred again before the backoff check", sent.length, 1)
+  await idle(h)
+  h.state.messages = afterTurn
+  await idle(h)
+  equal("deferred again before the backoff check", h.sent.length, 1)
 
   // A real message resets lastConsecutive, so the next deferred wait uses the base cooldown.
-  await say(hooks, "different text")
-  await sleep(180)
-  equal("still cancelled after the backoff reset", sent.length, 1)
-  await hooks.dispose()
+  await say(h, "different text")
+  await sleep(150)
+  equal("still cancelled after the backoff reset", h.sent.length, 1)
+  await dispose()
 }
 
 clearConfigs()
-writeJson(globalConfigFile, { enabled: true, log: false, cooldown_ms: 60 })
+writeJson(globalConfigFile, { enabled: true, log: false })
 {
-  const { ctx, sent } = makeCtx({ messages: turn1 })
-  const hooks = await serverPlugin.server(ctx)
-  await say(hooks, "message for a session we have never seen")
-  check("a chat.message for an unknown session is ignored", true)
-  await hooks.dispose()
+  const h = makeCtx({ messages: turn1 })
+  const dispose = await serverPlugin.setup(h.ctx)
+  await h.hookCallbacks.prompt({ sessionID: "ses_unknown", messageID: "m_x", prompt: { text: "hello" } })
+  check("a prompt for a session we have never seen is ignored", true)
+  await dispose()
 }
 
 /* ---------------------------------------------------------- tui entrypoint -- */
@@ -850,30 +988,31 @@ writeJson(globalConfigFile, { enabled: true, log: false, cooldown_ms: 60 })
 group("tui: source shape (JSX is not parseable by plain node)")
 const tuiSource = readFileSync(new URL("../src/tui.tsx", import.meta.url), "utf8")
 check("declares the opentui JSX runtime", tuiSource.includes("@jsxImportSource @opentui/solid"))
-check("default-exports { id, tui }", /export default \{ id, tui \}/.test(tuiSource))
-check("exports tui() as a function", /export const tui = async \(api\)/.test(tuiSource))
-check("does not also export server()", !/export default \{ id, tui, server/.test(tuiSource))
-check("registers the app_bottom host slot", /app_bottom/.test(tuiSource))
-check("declares the slash name", tuiSource.includes('const SLASH_NAME = "easycontinue"'))
-check("registers the palette command via the keymap API", tuiSource.includes("api.keymap.registerLayer"))
+check("default-exports { id, setup }", /export default \{ id, setup \}/.test(tuiSource))
+check("exports setup() as a function", /export const setup = async \(api\)/.test(tuiSource))
+check("does not carry the v1 tui() export", !/export const tui =/.test(tuiSource))
+check("appends to the prompt.footer.status slot", /append: "prompt\.footer\.status"/.test(tuiSource))
+check("does not use the removed app_bottom slot", !tuiSource.includes("app_bottom"))
+check("registers commands via keymap.layer", tuiSource.includes("api.keymap.layer"))
+check("does not use the removed registerLayer API", !tuiSource.includes("registerLayer"))
 check("does not use the deprecated api.command", !tuiSource.includes("api.command"))
+check("declares the slash name", tuiSource.includes('const SLASH_NAME = "easycontinue"'))
 check("uses the shared decision engine", tuiSource.includes("evaluateContinue"))
 check("uses the shared config writer", tuiSource.includes("setEnabled"))
 check("declares the edit slash name", tuiSource.includes('const EDIT_SLASH_NAME = "editeasycontinueconfig"'))
 check("opens the config with the OS editor", tuiSource.includes('import("node:child_process")'))
 check(
   "registers two palette commands",
-  (tuiSource.match(/namespace: "palette"/g) ?? []).length === 2,
-  String((tuiSource.match(/namespace: "palette"/g) ?? []).length),
+  (tuiSource.match(/palette: true/g) ?? []).length === 2,
+  String((tuiSource.match(/palette: true/g) ?? []).length),
 )
-check(
-  "no slash command carries the old product name",
-  !/slashName: "auto/i.test(tuiSource) && !/slashAliases: \["autocontinue"/i.test(tuiSource),
-)
+check("uses the v2 slash spec", tuiSource.includes("slash: { name: SLASH_NAME, aliases: SLASH_ALIASES }"))
+check("no v1 slashName/slashAliases keys remain", !/slashName:|slashAliases:/.test(tuiSource))
+check("the main slash name is not the old product name", !/const SLASH_NAME = "auto/i.test(tuiSource))
 
 /* --------------------------------------------------------------- installer -- */
 
-group("installer: tolerates a UTF-8 BOM in opencode.json")
+group("installer: tolerates a UTF-8 BOM and migrates the TUI half to cli.json")
 {
   // Windows editors commonly save opencode.json with a BOM. JSON.parse rejects it, which used
   // to make the installer skip the server half entirely and leave auto-continue silently off.
@@ -883,7 +1022,6 @@ group("installer: tolerates a UTF-8 BOM in opencode.json")
   mkdirSync(installerConfigDir, { recursive: true })
 
   const installerConfigFile = join(installerConfigDir, "opencode.json")
-  const installerTuiFile = join(installerConfigDir, "tui.json")
   writeFileSync(
     installerConfigFile,
     "\uFEFF" +
@@ -893,6 +1031,14 @@ group("installer: tolerates a UTF-8 BOM in opencode.json")
         2,
       ) +
       "\n",
+    "utf8",
+  )
+
+  // A pre-2.x tui.json: its TUI settings must be carried into the new cli.json.
+  const legacyTuiFile = join(installerConfigDir, "tui.json")
+  writeFileSync(
+    legacyTuiFile,
+    JSON.stringify({ plugin: ["./plugins/easy-continue"], theme: "tokyonight" }, null, 2) + "\n",
     "utf8",
   )
 
@@ -916,12 +1062,17 @@ group("installer: tolerates a UTF-8 BOM in opencode.json")
   )
   equal("installer preserves unrelated keys", installed.model, "opencode/deepseek-v4.1-flash-free")
 
-  const installedTui = JSON.parse(readFileSync(installerTuiFile, "utf8"))
+  const cliFile = join(installerConfigDir, "cli.json")
+  check("installer creates cli.json", existsSync(cliFile))
+  const installedCli = JSON.parse(readFileSync(cliFile, "utf8"))
   check(
-    "installer registers the TUI half",
-    installedTui.plugin.includes("./plugins/easy-continue"),
-    JSON.stringify(installedTui.plugin),
+    "installer registers the TUI half in cli.json",
+    installedCli.plugins.includes("./plugins/easy-continue"),
+    JSON.stringify(installedCli.plugins),
   )
+  equal("cli.json declares the 2.x schema", installedCli.$schema, "https://opencode.ai/v2/cli.json")
+  equal("cli.json inherits the legacy tui.json theme", installedCli.theme, "tokyonight")
+
   check(
     "installer copies the plugin package",
     existsSync(join(installerConfigDir, "plugins", "easy-continue", "package.json")),
