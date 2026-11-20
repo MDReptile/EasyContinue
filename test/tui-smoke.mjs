@@ -199,6 +199,9 @@ function makeApi(options = {}) {
         context: async () => options.messages ?? [],
         prompt: async (payload) => {
           captured.prompts.push(payload)
+          // Mirror the strict 2.x contract: the payload must carry a flat `text`;
+          // anything else gets rejected like the real API does.
+          if (typeof payload?.text !== "string") throw new Error('Missing key at ["text"]')
           return { data: {} }
         },
       },
@@ -386,7 +389,7 @@ console.log("\ntui: kick-on-enable")
   toggleCommand(captured).run()
   await settle()
   equal("kicks the idle session once", captured.prompts.length, 1)
-  equal("kick uses the configured text", captured.prompts[0]?.prompt?.text, "continue")
+  equal("kick uses the configured text", captured.prompts[0]?.text, "continue")
   equal("kick targets the current session", captured.prompts[0]?.sessionID, "ses_1")
   await dispose()
 }

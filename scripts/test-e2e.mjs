@@ -4,15 +4,18 @@
  *
  *   node scripts/test-e2e.mjs
  *
- * Creates an isolated profile under `.test-profile/e2e`, seeds it with a free model,
- * runs the real installer, starts `opencode serve`, sends a prompt, and asserts that
- * the plugin injected at least one continuation.
+ * Creates an isolated profile under `.test-profile/e2e`, seeds it with a test model
+ * (defaults to the developer's self-hosted llama.cpp model; provider block is copied
+ * from the real global config at runtime), runs the real installer, starts
+ * `opencode serve`, sends a prompt, and asserts that the plugin injected at least
+ * one continuation. Authentication uses the password `serve` prints on startup.
  *
- * Requires `opencode` on PATH and network access to the free model. Override the
- * defaults with E2E_MODEL, E2E_PORT or E2E_PROFILE.
+ * Requires `opencode` on PATH and access to the model. Override the defaults with
+ * E2E_MODEL, E2E_PORT or E2E_PROFILE.
  */
 import { spawn, spawnSync } from "node:child_process"
-import { mkdirSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { homedir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -23,7 +26,9 @@ const profile = process.env.E2E_PROFILE || join(packageRoot, ".test-profile", "e
 const configHome = join(profile, "config")
 const configDir = join(configHome, "opencode")
 const port = Number(process.env.E2E_PORT || 4098)
-const model = process.env.E2E_MODEL || "opencode/deepseek-v4.1-flash-free"
+// Default to the developer's self-hosted llama.cpp model (no login needed, genuinely free).
+// Point E2E_MODEL at any other model to override.
+const model = process.env.E2E_MODEL || "local/qwen3.8-flash-next-iq3_s"
 const base = `http://127.0.0.1:${port}`
 
 function log(message) {
@@ -40,37 +45,76 @@ function writeJson(file, value) {
   writeFileSync(file, JSON.stringify(value, null, 2) + "\n", "utf8")
 }
 
-function stop(child) {
-  if (!child) return
+/**
+ * Copy the provider block for the chosen model out of the developer's real global config
+ * into the isolated profile, so self-hosted/local providers work without login and no
+ * secrets get committed to the repo. Returns undefined when the model needs no custom
+ * provider (e.g. built-in providers with their own auth).
+ */
+function providerBlockFor(modelID) {
+  const [providerID] = modelID.split("/")
+  if (!providerID) return undefined
+  const realConfig = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "opencode", "opencode.json")
+  if (!existsSync(realConfig)) return undefined
   try {
-    child.kill()
+    const parsed = JSON.parse(readFileSync(realConfig, "utf8"))
+    return parsed?.provider?.[providerID]
   } catch {
-    // Best effort; taskkill below handles the Windows process tree.
-  }
-  if (process.platform === "win32") {
-    spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" })
-    // `opencode serve` can outlive the cmd.exe shim, so make sure it is gone.
-    spawnSync("taskkill", ["/IM", "opencode.exe", "/F"], { stdio: "ignore" })
+    return undefined
   }
 }
 
-async function waitForServer(timeoutMs = 180000) {
+function stop(child) {
+  if (!child) return
+  if (process.platform === "win32") {
+    // Kill the spawned process tree FIRST (taskkill /T reaches the real opencode.exe under the
+    // cmd.exe shim). Calling child.kill() first kills only the shim and orphans the server.
+    // Never `taskkill /IM opencode.exe /F` - that kills every opencode on the machine.
+    spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" })
+  }
+  try {
+    child.kill()
+  } catch {
+    // Best effort; the tree kill above already handled Windows.
+  }
+}
+
+// opencode 2.3.0 `serve` secures the API by default and prints the generated password on
+// startup ("server password <token>"). Capture it from the child output and authenticate as
+// HTTP Basic `opencode:<token>` on every request. Note: 2.3.0 has no /api/health route -
+// wrong credentials give 401 on any /api path, correct ones 404 - so use /api/info instead.
+let serverPassword = null
+function authHeaders(extra = {}) {
+  if (!serverPassword) return extra
+  const token = Buffer.from(`opencode:${serverPassword}`).toString("base64")
+  return { ...extra, authorization: `Basic ${token}` }
+}
+
+function harvestPassword(chunk) {
+  const match = /server password (\S+)/.exec(chunk)
+  if (match) serverPassword = match[1]
+}
+
+async function waitForServer(timeoutMs = 120000) {
   const end = Date.now() + timeoutMs
+  let lastStatus = 0
   while (Date.now() < end) {
     try {
-      const response = await fetch(`${base}/api/health`)
+      const response = await fetch(`${base}/api/info`, { headers: authHeaders() })
+      lastStatus = response.status
       if (response.ok) return true
     } catch {
       // Not listening yet.
     }
     await new Promise((resolve) => setTimeout(resolve, 500))
   }
+  console.log(`[e2e] last health status: ${lastStatus}${serverPassword ? "" : " (never saw the server password line)"}`)
   return false
 }
 
 /** 2.x `/session/{id}/context` returns the active transcript (after the last compaction). */
 async function getMessages(sessionID) {
-  const response = await fetch(`${base}/api/session/${sessionID}/context`)
+  const response = await fetch(`${base}/api/session/${sessionID}/context`, { headers: authHeaders() })
   const json = await response.json()
   return Array.isArray(json) ? json : (json?.data ?? [])
 }
@@ -92,11 +136,14 @@ async function main() {
   rmSync(profile, { recursive: true, force: true })
   mkdirSync(configDir, { recursive: true })
 
-  // Seed the profile with the free model and the legacy plugin, then let the real
-  // installer replace the legacy entry and register both halves.
+  // Seed the profile with the test model (plus its provider block from the real global
+  // config, for self-hosted providers) and the legacy plugin, then let the real installer
+  // replace the legacy entry and register both halves.
+  const provider = providerBlockFor(model)
   writeJson(join(configDir, "opencode.json"), {
     $schema: "https://opencode.ai/config.json",
     model,
+    ...(provider ? { provider: { [model.split("/")[0]]: provider } } : {}),
     plugin: ["opencode-auto-continue"],
   })
   writeJson(join(configDir, "easycontinue.json"), {
@@ -120,7 +167,7 @@ async function main() {
   }
   log("installed plugin into isolated profile")
 
-  const child = spawn("opencode", ["serve", "--port", String(port), "--print-logs", "--log-level", "INFO"], {
+  const child = spawn("opencode", ["serve", "--port", String(port), "--print-logs", "--log-level", "info"], {
     cwd: packageRoot,
     env: {
       ...process.env,
@@ -135,9 +182,11 @@ async function main() {
   let output = ""
   child.stdout.on("data", (chunk) => {
     output += chunk
+    harvestPassword(chunk)
   })
   child.stderr.on("data", (chunk) => {
     output += chunk
+    harvestPassword(chunk)
   })
 
   try {
@@ -149,7 +198,7 @@ async function main() {
 
     const sessionResponse = await fetch(`${base}/api/session`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: authHeaders({ "content-type": "application/json" }),
       body: "{}",
     })
     const sessionJson = await sessionResponse.json()
@@ -157,10 +206,11 @@ async function main() {
     log(`session ${session.id}`)
 
     // The session inherits the profile's default model, so the prompt only carries text.
+    // 2.3.0 REST body is FLAT: { text } (OpenAPI: required ["text"], additionalProperties false).
     const promptResponse = await fetch(`${base}/api/session/${session.id}/prompt`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ prompt: { text: "Reply with exactly: OK" } }),
+      headers: authHeaders({ "content-type": "application/json" }),
+      body: JSON.stringify({ text: "Reply with exactly: OK" }),
     })
     if (!promptResponse.ok) {
       fail(`prompt failed: ${promptResponse.status} ${await promptResponse.text()}`)

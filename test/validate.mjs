@@ -535,7 +535,8 @@ writeJson(globalConfigFile, { enabled: true, log: false })
   check("registers the prompt hook", typeof h.hookCallbacks.prompt === "function")
   await idle(h)
   equal("injects one continuation", h.sent.length, 1)
-  equal("injects the configured text", h.sent[0]?.prompt?.text, "continue")
+  equal("injects the configured text", h.sent[0]?.text, "continue")
+  check("sends the prompt flat (plugin client, not the REST wrapper)", h.sent[0]?.prompt === undefined)
   equal("targets the idle session", h.sent[0]?.sessionID, "ses_1")
 
   // Same assistant turn again -> the guard must hold.
@@ -551,7 +552,7 @@ writeJson(globalConfigFile, { enabled: true, log: false, cooldown_ms: 60000 })
   const dispose = await serverPlugin.setup(h.ctx)
   await idle(h)
   equal("injects against a v2-shaped transcript", h.sent.length, 1)
-  equal("injects the configured text", h.sent[0]?.prompt?.text, "continue")
+  equal("injects the configured text", h.sent[0]?.text, "continue")
   await dispose()
 }
 
@@ -715,7 +716,7 @@ writeJson(globalConfigFile, {
 
   await idle(h)
   equal("first continuation", h.sent.length, 1)
-  equal("first message text", h.sent[0]?.prompt?.text, "just say ok")
+  equal("first message text", h.sent[0]?.text, "just say ok")
 
   h.state.messages = [user("u1", "do the thing"), assistant("a1"), user("u2", "just say ok"), assistant("a2")]
   await idle(h)

@@ -212,7 +212,14 @@ export const setup = async (api) => {
       if (!decision.ok) return
 
       // A 2.x session keeps its own agent/model, so the continuation is just the text.
-      await api.client.session.prompt({ sessionID, prompt: { text: config().message } })
+      // The 2.x prompt payload is FLAT (`{ sessionID, text }`) - the REST endpoint declares
+      // required ["text"] with additionalProperties false, and `api.client` talks to that
+      // same API. Fall back to the nested shape for older hosts that wrapped it in `prompt`.
+      try {
+        await api.client.session.prompt({ sessionID, text: config().message })
+      } catch {
+        await api.client.session.prompt({ sessionID, prompt: { text: config().message } })
+      }
     } catch {
       // Best effort only - the server half will pick the session up on the next idle.
     }

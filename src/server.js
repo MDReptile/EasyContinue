@@ -67,13 +67,19 @@ export const setup = async (ctx) => {
   }
 
   async function writeLog(level, message, extra) {
-    try {
-      if (typeof ctx.client?.app?.log === "function") {
-        await ctx.client.app.log({ body: { service: id, level, message, extra } })
+    const entry = { service: id, level, message }
+    if (extra) entry.extra = extra
+    // The plugin context itself is a server client, so app.log lives directly on ctx.app (the
+    // `ctx.client.app.log` form only exists on SDK-style clients). Try every shape before
+    // giving up to the console; the server captures plugin stdout.
+    for (const call of [ctx.app?.log, ctx.client?.app?.log]) {
+      if (typeof call !== "function") continue
+      try {
+        await call(entry)
         return
+      } catch {
+        // try the next sink
       }
-    } catch {
-      // fall through to the console
     }
     try {
       const line = `[${id}] ${message}${extra ? ` ${JSON.stringify(extra)}` : ""}`
@@ -160,9 +166,13 @@ export const setup = async (ctx) => {
   /**
    * A 2.x session keeps its own agent/model, so a continuation is just the text - no need to
    * replay the previous turn's agent or model the way v1's session.prompt required.
+   *
+   * NOTE: the plugin-context client takes the prompt FLAT (`{ sessionID, text }`), unlike the
+   * REST/SDK shape (`{ sessionID, prompt: { text } }`). Sending the wrapped form to the plugin
+   * client is rejected with `Missing key at ["text"]` and the continuation silently never lands.
    */
   async function sendContinuation(sessionID, config) {
-    await ctx.session.prompt({ sessionID, prompt: { text: config.message } })
+    await ctx.session.prompt({ sessionID, text: config.message })
   }
 
   /** Re-reads the config, re-checks every guard, then injects once. */

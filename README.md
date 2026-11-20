@@ -293,8 +293,8 @@ to watch your input. On every completion it:
    `src/shared.js`
 4. re-checks that the session is still idle — the cooldown may have deferred us, and a session
    that started a new execution is never interrupted
-5. injects the continuation with `session.prompt({ sessionID, prompt: { text } })`; 2.x sessions
-   keep their own agent and model, so nothing else needs replaying
+5. injects the continuation with `ctx.session.prompt({ sessionID, text })` — the 2.x payload is
+   flat; 2.x sessions keep their own agent and model, so nothing else needs replaying
 
 Guards against runaway loops:
 
