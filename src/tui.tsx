@@ -127,14 +127,13 @@ export const setup = async (api) => {
     return (
       // No width="100%" and shrinkable: the footer composes [native location label | plugin
       // claims] in one flex row, and a non-shrinking full-width box would squeeze the native
-      // path label out of the bar. The variable-length tail truncates on narrow terminals.
+      // path label out of the bar. The label is intentionally terse ("EC ON") because the same
+      // row carries opencode's own context/cost readout; the variable-length tail truncates.
       <box flexShrink={1} flexDirection="row" gap={1} paddingLeft={2} paddingRight={2}>
-        <text flexShrink={0} fg={on() ? onColor() : offColor()}>{on() ? "●" : "○"}</text>
-        <text flexShrink={0} fg={on() ? onColor() : offColor()}>EasyContinue</text>
-        <text flexShrink={0} fg={on() ? theme().text.base : offColor()}>{on() ? "ON" : "OFF"}</text>
+        <text flexShrink={0} fg={on() ? onColor() : offColor()}>{on() ? "● EC ON" : "○ EC OFF"}</text>
         <text flexShrink={0} fg={theme().text.muted}>v{PLUGIN_VERSION}</text>
         <text flexShrink={1} wrapMode="none" truncate fg={theme().text.muted}>
-          {on() ? describeConfig(config(), usage()) : `/${SLASH_NAME} to enable`}
+          {on() ? describeConfig(config(), usage()) : `/${SLASH_ALIASES[0]} to enable`}
         </text>
       </box>
     )

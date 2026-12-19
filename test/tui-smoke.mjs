@@ -292,9 +292,8 @@ console.log("\ntui: registration")
   )
 
   const off = renderSlot(captured)
-  check("indicator is branded", off.includes("EasyContinue"), off)
-  check("indicator shows the off state", off.includes("OFF"), off)
-  check("indicator advertises the slash command", off.includes("/easycontinue"), off)
+  check("indicator is branded with the short label", off.includes("○ EC OFF"), off)
+  check("indicator advertises the shortest slash alias", off.includes("/ec to enable"), off)
 
   command.run()
   await settle()
@@ -304,7 +303,7 @@ console.log("\ntui: registration")
   check("toast names the file", String(captured.toasts[0].message).includes("easycontinue.json"))
 
   const on = renderSlot(captured)
-  check("indicator flips to on", on.includes("EasyContinue") && on.includes("ON"), on)
+  check("indicator flips to on", on.includes("● EC ON"), on)
   check("indicator shows the active settings", on.includes("continue"), on)
 
   command.run()

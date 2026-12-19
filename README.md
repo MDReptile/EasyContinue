@@ -118,7 +118,7 @@ both (you'll get doubled continuations).
 Your existing `~/.config/opencode/auto-continue.json` from the original plugin is **carried
 forward**: the installer copies it to `easycontinue.json` (leaving the original in place), and the
 plugin still reads the old name as a lower-precedence fallback. If it says `"enabled": true` then
-EasyContinue starts enabled and the status line reads `● EasyContinue ON` on first launch.
+EasyContinue starts enabled and the status line reads `● EC ON` on first launch.
 
 <details>
 <summary>Installing by hand</summary>
@@ -168,12 +168,15 @@ Changes are picked up on the next session event.
 The indicator renders in the status area under the prompt input (`prompt.footer.status` slot):
 
 ```
-  ● EasyContinue ON  Continue. Do n… · 2/5 left · 10s
+  ● EC ON v0.2.1  Continue. Do n… · 2/5 left · 10s
 ```
 
 ```
-  ○ EasyContinue OFF  /easycontinue to enable
+  ○ EC OFF v0.2.1  /ec to enable
 ```
+
+The label is deliberately terse (`EC`, not `EasyContinue`): the footer is one flex row shared with
+opencode's own context/cost readout, and everything has to fit.
 
 - `●` / `○` is the enabled state — success colour when on, muted when off.
 - `Continue. Do n…` is the configured `message`, cut to 15 characters so a long directive cannot
@@ -389,9 +392,9 @@ layer in global mode. You can confirm reachability from any other TUI plugin wit
 `api.keymap.commands()`.
 
 **The status indicator is missing.** It renders in the prompt footer's status row, sharing that
-flex row with opencode's own content. The indicator truncates rather than displacing anything,
-but on an extremely narrow terminal the fixed part (about 24 columns) can push it off. The
-command still works without the indicator.
+flex row with opencode's own content. The indicator truncates rather than displacing anything, but
+on an extremely narrow terminal even its short fixed label can push it off. The command still works
+without the indicator.
 
 **The context/cost readout in the bottom right disappeared.** That readout is opencode's own
 built-in `opencode.prompt.footer` plugin (`101.3k (39%) · 99.9% cache · ctrl+p commands`), not
