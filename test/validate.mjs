@@ -495,11 +495,39 @@ const pushEvent = (h, type, sessionID, extra = {}) => {
   return sleep(30)
 }
 
-const idle = (h, sessionID = "ses_1") => pushEvent(h, "session.execution.succeeded", sessionID)
+/**
+ * A burst only fires once the user has said something (the armed guard in `src/server.js`), so a
+ * session has to be armed with a real user prompt before it can continue. `arm` is idempotent per
+ * harness+session; groups that need the message at a specific point (before an interrupt, after a
+ * re-enable) call it directly.
+ */
+const armedByHarness = new WeakMap()
+const markArmed = (h, sessionID) => {
+  let armed = armedByHarness.get(h)
+  if (!armed) {
+    armed = new Set()
+    armedByHarness.set(h, armed)
+  }
+  armed.add(sessionID)
+}
+const admitted = (h, text, sessionID) => h.hookCallbacks.prompt?.({ sessionID, messageID: "m_user", prompt: { text } })
+
+const arm = async (h, sessionID = "ses_1", text = "do the thing") => {
+  if (armedByHarness.get(h)?.has(sessionID)) return
+  markArmed(h, sessionID)
+  await admitted(h, text, sessionID)
+}
+
+const idle = async (h, sessionID = "ses_1") => {
+  await arm(h, sessionID)
+  return pushEvent(h, "session.execution.succeeded", sessionID)
+}
 const interrupted = (h, sessionID = "ses_1") => pushEvent(h, "session.execution.interrupted", sessionID)
 
+/** A further user message mid-burst: always delivered, and leaves the session armed. */
 const say = async (h, text, sessionID = "ses_1") => {
-  await h.hookCallbacks.prompt?.({ sessionID, messageID: "m_user", prompt: { text } })
+  markArmed(h, sessionID)
+  await admitted(h, text, sessionID)
 }
 
 const turn1 = [user("u1", "do the thing"), assistant("a1")]
@@ -690,6 +718,7 @@ writeJson(globalConfigFile, { enabled: true, log: false, cooldown_ms: 0 })
 {
   const h = makeCtx({ messages: turn1 })
   const dispose = await serverPlugin.setup(h.ctx)
+  await arm(h)
   await interrupted(h)
   await idle(h)
   equal("execution.interrupted suppresses the next completion", h.sent.length, 0)
@@ -793,8 +822,75 @@ writeJson(globalConfigFile, {
     message: "just say ok",
     cooldown_ms: 0,
   })
+  // The fresh burst is disarmed; the user's own message arms it.
+  await say(h, "carry on then")
   await idle(h)
   equal("re-enabling continues again", h.sent.length, 1)
+  await dispose()
+}
+
+group("server: enabling over an idle session waits for the user")
+clearConfigs()
+writeJson(globalConfigFile, {
+  enabled: false,
+  log: false,
+  cooldown_ms: 0,
+  max_consecutive: 5,
+  message: "just say ok",
+})
+{
+  const h = makeCtx({ messages: turn1 })
+  const dispose = await serverPlugin.setup(h.ctx)
+
+  await idle(h)
+  equal("nothing happens while disabled", h.sent.length, 0)
+
+  // Switch on without the user saying anything: the session is idle right now, and speaking over
+  // it is exactly what the old build did wrong.
+  writeJson(globalConfigFile, {
+    enabled: true,
+    log: false,
+    cooldown_ms: 0,
+    max_consecutive: 5,
+    message: "just say ok",
+  })
+  await idle(h)
+  await idle(h)
+  equal("enabling alone never injects", h.sent.length, 0)
+
+  // The user's own message arms the burst; the next idle then continues.
+  await say(h, "finish the refactor")
+  await idle(h)
+  equal("the user's message arms the burst", h.sent.length, 1)
+  await dispose()
+}
+
+group("server: enabling mid-turn continues when that turn finishes")
+clearConfigs()
+writeJson(globalConfigFile, {
+  enabled: false,
+  log: false,
+  cooldown_ms: 0,
+  max_consecutive: 5,
+  message: "just say ok",
+})
+{
+  const h = makeCtx({ messages: turn1 })
+  const dispose = await serverPlugin.setup(h.ctx)
+
+  // The user's prompt starts running while the plugin is still off...
+  await say(h, "finish the refactor")
+  // ...and the plugin is switched on before that execution completes. The turn they themselves
+  // started is exactly the message a fresh burst waits for, so the completion continues.
+  writeJson(globalConfigFile, {
+    enabled: true,
+    log: false,
+    cooldown_ms: 0,
+    max_consecutive: 5,
+    message: "just say ok",
+  })
+  await idle(h)
+  equal("a burst enabled mid-turn is armed by the running user prompt", h.sent.length, 1)
   await dispose()
 }
 
@@ -833,6 +929,7 @@ writeJson(globalConfigFile, {
   // state (wasEnabled stays true). Only the bumped reset_nonce can reset the burst.
   setEnabled(projectDir, false)
   setEnabled(projectDir, true)
+  await say(h, "keep going")
   await idle(h)
   equal("the bumped nonce resets the burst", h.sent.length, 3)
   await dispose()
@@ -859,12 +956,13 @@ writeJson(globalConfigFile, {
   h.state.messages = [user("u1", "do the thing"), assistant("a1"), user("u2", "just say ok")]
   setEnabled(projectDir, false)
   setEnabled(projectDir, true)
+  await say(h, "keep going")
   await idle(h)
   equal("re-enable continues the same turn again", h.sent.length, 2)
   await dispose()
 }
 
-group("server: startup kicks already-idle sessions")
+group("server: an already-idle session waits for the user")
 clearConfigs()
 writeJson(globalConfigFile, { enabled: true, log: false })
 {
@@ -873,10 +971,16 @@ writeJson(globalConfigFile, { enabled: true, log: false })
     list: [{ id: "ses_1", location: { directory: projectDir }, time: { busy: 100, idle: 200 } }],
   })
   const dispose = await serverPlugin.setup(h.ctx)
-  // No event is fired; opencode does not re-emit completions for an already-idle session,
-  // so the startup sweep must pick it up from the session list's busy/idle timestamps.
+  // No event is fired; opencode does not re-emit completions for an already-idle session, so the
+  // startup sweep notices it. Noticing is all it may do: the burst is unarmed until the user speaks,
+  // and a conversation the user already finished must not be restarted by a plugin start.
   await sleep(30)
-  equal("kicks the already-idle session on startup", h.sent.length, 1)
+  equal("startup does not speak over an already-idle session", h.sent.length, 0)
+
+  // The user's own message arms it, and the sweep's bookkeeping still allows the continuation.
+  await say(h, "actually, keep going")
+  await pushEvent(h, "session.execution.succeeded", "ses_1")
+  equal("the already-idle session continues once the user speaks", h.sent.length, 1)
   await dispose()
 }
 
@@ -906,6 +1010,7 @@ writeJson(globalConfigFile, { enabled: true, log: false })
 {
   const h = makeCtx({ messages: turn1 })
   const dispose = await serverPlugin.setup(h.ctx)
+  await arm(h)
   h.events.push({ type: "session.execution.succeeded", properties: { sessionID: "ses_1" } })
   await sleep(30)
   equal("handles the properties fallback", h.sent.length, 1)
@@ -998,7 +1103,11 @@ check("registers commands via keymap.layer", tuiSource.includes("api.keymap.laye
 check("does not use the removed registerLayer API", !tuiSource.includes("registerLayer"))
 check("does not use the deprecated api.command", !tuiSource.includes("api.command"))
 check("declares the slash name", tuiSource.includes('const SLASH_NAME = "easycontinue"'))
-check("uses the shared decision engine", tuiSource.includes("evaluateContinue"))
+check("uses the shared burst counter", tuiSource.includes("countTrailingContinues"))
+check(
+  "never injects prompts itself (the server half owns injection)",
+  !tuiSource.includes("session.prompt"),
+)
 check("uses the shared config writer", tuiSource.includes("setEnabled"))
 check("declares the edit slash name", tuiSource.includes('const EDIT_SLASH_NAME = "editeasycontinueconfig"'))
 check("opens the config with the OS editor", tuiSource.includes('import("node:child_process")'))

@@ -300,7 +300,11 @@ console.log("\ntui: registration")
   equal("toggle persisted to disk", readEnabled(), true)
   equal("toggle showed one toast", captured.toasts.length, 1)
   equal("toast variant", captured.toasts[0].variant, "success")
-  check("toast names the file", String(captured.toasts[0].message).includes("easycontinue.json"))
+  check(
+    "toast says the burst waits for the user's next message",
+    String(captured.toasts[0].message).includes("your next message"),
+    captured.toasts[0].message,
+  )
 
   const on = renderSlot(captured)
   check("indicator flips to on", on.includes("● EC ON"), on)
@@ -380,16 +384,16 @@ console.log("\ntui: indicator falls back to the cap with no current session")
   await dispose()
 }
 
-console.log("\ntui: kick-on-enable")
+console.log("\ntui: enabling does not speak for the user")
 {
   setConfig({ enabled: false })
   const { api, captured } = makeApi({ messages: turn })
   const dispose = await plugin.setup(api)
   toggleCommand(captured).run()
   await settle()
-  equal("kicks the idle session once", captured.prompts.length, 1)
-  equal("kick uses the configured text", captured.prompts[0]?.text, "continue")
-  equal("kick targets the current session", captured.prompts[0]?.sessionID, "ses_1")
+  // The TUI must not inject: switching EasyContinue on next to an idle session has to wait for the
+  // user's own message (the server half arms the burst from the prompt hook).
+  equal("enabling sends nothing itself", captured.prompts.length, 0)
   await dispose()
 }
 
@@ -425,7 +429,14 @@ console.log("\ntui: re-enabling resets the burst counter")
   const dispose = await plugin.setup(exhausted.api)
   toggleCommand(exhausted.captured).run()
   await settle()
-  equal("re-enabling kicks past the old max_consecutive", exhausted.captured.prompts.length, 1)
+  equal("re-enabling sends nothing from the TUI", exhausted.captured.prompts.length, 0)
+  // The baseline is re-set on enable, so the indicator shows the full fresh budget rather than the
+  // exhausted count of the previous burst.
+  check(
+    "re-enabling shows a fresh budget",
+    textOf(exhausted.captured.slotClaims[0]?.render?.()).includes("1/1 left"),
+    textOf(exhausted.captured.slotClaims[0]?.render?.()),
+  )
   await dispose()
 }
 

@@ -18,10 +18,15 @@ backoff, subagent skipping, and an abort guard.
   / `.failed` on the 2.x event bus).
 - 2.x sessions keep their own agent and model, so a continuation is just the text.
 - Re-reads the config on every completion, so a toggle or a hand edit applies immediately.
-- Already-idle sessions are picked up at startup from the session list's busy/idle timestamps.
+- Already-idle sessions are noticed at startup from the session list's busy/idle timestamps, but
+  a burst only starts after you send a message of your own (see safety guards).
 
 ### Safety guards
 
+- **A burst waits for you.** Starting opencode or switching EasyContinue on never injects into an
+  already idle session — a conversation you have already finished stays finished. The burst
+  "arms" when you send a message yourself (or was already armed by the turn running when you
+  switched it on), and only then does idle trigger continuations.
 - `max_consecutive` caps a burst of continuations; `0` means unlimited.
 - The same assistant turn is never continued twice.
 - **Escape/abort is respected.** An aborted turn (`session.execution.interrupted`) suppresses the
@@ -41,7 +46,8 @@ backoff, subagent skipping, and an abort guard.
 - `/editeasycontinueconfig` (alias `/ecconfig`) opens the config file in your OS editor.
 - A live status indicator appended to opencode's `prompt.footer.status` slot shows the state,
   the message, the remaining budget, and the cooldown.
-- Turning it on while the current session is already idle kicks the session once immediately.
+- Turning it on never speaks for you: if the session is idle it waits for your next message, and
+  if a turn is already running it continues when that turn finishes.
 
 ### Configuration
 
@@ -150,8 +156,9 @@ Both commands appear in the command palette under **EasyContinue**.
 Type `/easycontinue` (or just `/ec`). A toast confirms the new state.
 
 The switch is written straight to the config file, so it survives restarts and is picked up by
-the running server immediately. If the current session is already idle, turning it on continues
-that session once right away. Turning it on also starts a new burst, so a session that already hit
+the running server immediately. Turning it on never injects by itself: if the session is idle it
+waits for your next message before the burst can fire. Turning it on also starts a new burst, so
+a session that already hit
 `max_consecutive` gets a fresh budget.
 
 ### Edit the config
@@ -168,11 +175,11 @@ Changes are picked up on the next session event.
 The indicator renders in the status area under the prompt input (`prompt.footer.status` slot):
 
 ```
-  ● EC ON v0.2.1  Continue. Do n… · 2/5 left · 10s
+  ● EC ON v0.3.0  Continue. Do n… · 2/5 left · 10s
 ```
 
 ```
-  ○ EC OFF v0.2.1  /ec to enable
+  ○ EC OFF v0.3.0  /ec to enable
 ```
 
 The label is deliberately terse (`EC`, not `EasyContinue`): the footer is one flex row shared with
@@ -258,7 +265,8 @@ other guards still apply.
 ### About `cooldown_ms`
 
 It is a floor on how often continuations can fire in a session, not a delay before the first one —
-enabling while idle continues immediately. If a session goes idle again sooner than `cooldown_ms`
+the message that arms a burst does not start the clock, so the first continuation fires as soon as
+the session goes idle. If a session goes idle again sooner than `cooldown_ms`
 after the last continuation, that one is *deferred* to a timer rather than dropped. When the timer
 fires it re-checks everything — the config, whether the session is still idle, and whether you have
 typed since — so a pending cooldown can never inject into a stale session.
@@ -288,19 +296,25 @@ without them colliding. Each half default-exports the 2.x definition shape `{ id
 
 **`src/server.js`** pumps `ctx.event.subscribe(...)` (an async iterable in 2.x) watching
 `session.execution.started/succeeded/failed/interrupted`, and registers `ctx.session.hook("prompt")`
-to watch your input. On every completion it:
+to watch your input — which also *arms* the burst, since a burst never fires before you have sent
+a message yourself. On every completion it:
 
 1. re-reads the config (so a toggle or a hand edit applies at once)
-2. skips subagent sessions when `skip_subagents` is set
-3. loads the active transcript via `session.context()` and decides via `evaluateContinue()` in
+2. stops unless the burst is armed (a real user prompt since opencode started or since the plugin
+   was switched back on)
+3. skips subagent sessions when `skip_subagents` is set
+4. loads the active transcript via `session.context()` and decides via `evaluateContinue()` in
    `src/shared.js`
-4. re-checks that the session is still idle — the cooldown may have deferred us, and a session
+5. re-checks that the session is still idle — the cooldown may have deferred us, and a session
    that started a new execution is never interrupted
-5. injects the continuation with `ctx.session.prompt({ sessionID, text })` — the 2.x payload is
+6. injects the continuation with `ctx.session.prompt({ sessionID, text })` — the 2.x payload is
    flat; 2.x sessions keep their own agent and model, so nothing else needs replaying
 
 Guards against runaway loops:
 
+- a burst only fires once **you** have sent a message: starting opencode or switching the plugin
+  on never injects into an already idle session (a turn already running when you switch it on
+  counts as yours, so that one continues when it finishes)
 - the transcript tail is scanned for consecutive `continue` messages; `max_consecutive` caps them
   and any real user message resets the count. Restarting opencode or switching the plugin back on
   also resets the count, so a fresh burst starts with a full budget
@@ -314,8 +328,9 @@ Guards against runaway loops:
   `continue` never lands alongside something you just sent (it also resets the backoff, since your
   message ends the current burst)
 - per-session state is dropped on `session.deleted` and swept after an hour of silence
-- the startup sweep kicks sessions that were already idle before the server (re)started, using the
-  `time.busy` / `time.idle` timestamps from `session.list`
+- the startup sweep notices sessions that were already idle before the server (re)started, using
+  the `time.busy` / `time.idle` timestamps from `session.list` — it sets up their burst baseline
+  but, since the burst is unarmed, never speaks until the user sends a message
 
 **`src/tui.tsx`** registers `/easycontinue` and `/editeasycontinueconfig` through
 `api.keymap.layer(...)` — a factory returning `{ mode: "global", commands: [...] }`, where each
@@ -324,8 +339,9 @@ modeless layer defaults to the `base` mode, which is only active while nothing e
 keymap mode (dialogs, menus, the composer, and the slash-completion popup all push one), and an
 inactive layer means the popup finds no match and swallows Enter, making slash input look dead.
 The indicator is rendered by claiming the `prompt.footer.status` slot with `api.ui.slot(...)`.
-When you switch EasyContinue on while the current session is already idle, it kicks the session
-once using the same decision function, so the feature feels immediate. The config command is just
+The TUI never injects anything itself: switching EasyContinue on only writes the config and resets
+the indicator's burst baseline, and the server half waits for the user's next message before the
+burst can fire. The config command is just
 a shortcut: it resolves the write-target file, seeds it with the resolved settings if missing, and
 hands it to your OS.
 

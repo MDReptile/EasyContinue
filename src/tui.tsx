@@ -22,10 +22,8 @@ import {
   countTrailingContinues,
   describeConfig,
   ensureConfigFile,
-  evaluateContinue,
   loadConfig,
   newestMessageID,
-  sessionIsBusy,
   setEnabled,
   unwrap,
 } from "./shared.js"
@@ -179,54 +177,6 @@ export const setup = async (api) => {
 
   /* ---------------------------------------------------------------- toggle -- */
 
-  function isBusy(sessionID) {
-    try {
-      const status = api.data?.session?.status?.(sessionID)
-      if (status === undefined) return false
-      return String(status) === "running"
-    } catch {
-      return false
-    }
-  }
-
-  /**
-   * When EasyContinue is switched on while the current session is already sitting idle,
-   * nothing would happen until the next execution completes - so kick it once, using exactly
-   * the same decision rules as the server half.
-   */
-  async function kickCurrentSession() {
-    const sessionID = currentSessionID()
-    if (!sessionID) return
-
-    try {
-      if (isBusy(sessionID)) return
-
-      const messages = unwrap(await api.client.session.context({ sessionID }))
-      if (!Array.isArray(messages)) return
-
-      if (!baselines.has(sessionID)) {
-        baselines.set(sessionID, newestMessageID(messages))
-      }
-
-      const decision = evaluateContinue(messages, config(), {
-        baselineMessageID: baselines.get(sessionID),
-      })
-      if (!decision.ok) return
-
-      // A 2.x session keeps its own agent/model, so the continuation is just the text.
-      // The 2.x prompt payload is FLAT (`{ sessionID, text }`) - the REST endpoint declares
-      // required ["text"] with additionalProperties false, and `api.client` talks to that
-      // same API. Fall back to the nested shape for older hosts that wrapped it in `prompt`.
-      try {
-        await api.client.session.prompt({ sessionID, text: config().message })
-      } catch {
-        await api.client.session.prompt({ sessionID, prompt: { text: config().message } })
-      }
-    } catch {
-      // Best effort only - the server half will pick the session up on the next idle.
-    }
-  }
-
   function toast(spec) {
     try {
       if (typeof api.ui?.toast?.show === "function") {
@@ -242,9 +192,8 @@ export const setup = async (api) => {
   async function toggle() {
     const next = !config().enabled
 
-    let file
     try {
-      file = setEnabled(projectDir(), next)
+      setEnabled(projectDir(), next)
     } catch (error) {
       toast({
         variant: "error",
@@ -260,15 +209,15 @@ export const setup = async (api) => {
     toast({
       variant: next ? "success" : "warning",
       title: "EasyContinue",
-      message: next ? `Auto-continue enabled · ${file}` : "Auto-continue disabled",
+      message: next ? "Auto-continue armed · continues after your next message" : "Auto-continue disabled",
       duration: 4000,
     })
 
     if (next) {
       // A fresh enable starts a new burst, so the transcript's existing continuations no longer
-      // count against max_consecutive.
+      // count against max_consecutive. Nothing is injected here: the server half waits for the
+      // user's own next message before the burst can fire.
       baselines.clear()
-      await kickCurrentSession()
       refreshUsage()
     }
   }

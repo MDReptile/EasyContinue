@@ -55,7 +55,7 @@ const WATCH_EVENTS = [
 
 export const setup = async (ctx) => {
   const directory = ctx.location?.directory ?? ctx.directory ?? process.cwd()
-  /** @type {Map<string, {lastInjectedAt: number, lastConsecutive: number, lastAssistantMessageID: string|undefined, lastInjectedText: string|undefined, lastInjectedTextUntil: number, inFlight: boolean, aborted: boolean, busy: boolean, timer: any, touchedAt: number, baselineMessageID: string|undefined, initialized: boolean, lastEnabled: boolean|undefined, resetPending: boolean, lastNonce: number}>} */
+  /** @type {Map<string, {lastInjectedAt: number, lastConsecutive: number, lastAssistantMessageID: string|undefined, lastInjectedText: string|undefined, lastInjectedTextUntil: number, inFlight: boolean, aborted: boolean, busy: boolean, timer: any, touchedAt: number, baselineMessageID: string|undefined, initialized: boolean, lastEnabled: boolean|undefined, resetPending: boolean, lastNonce: number, armed: boolean}>} */
   const states = new Map()
   const cleanups = []
 
@@ -113,6 +113,12 @@ export const setup = async (ctx) => {
         // Last reset_nonce seen. A bumped nonce means the plugin was switched on, so the
         // burst resets even when no execution.succeeded fired while it was disabled.
         lastNonce: 0,
+        // A burst only fires once the user has said something themselves. Unarmed at the start of
+        // a burst (opencode start/restart, or a disabled -> enabled transition) and unarmed again
+        // whenever the burst resets; a real prompt admits arms it. Without this, switching the
+        // plugin on over an already idle session would inject immediately, speaking over a
+        // conversation the user had already finished.
+        armed: false,
       }
       states.set(sessionID, state)
     }
@@ -184,6 +190,19 @@ export const setup = async (ctx) => {
     const { config } = loadConfig(directory)
     if (!config.enabled) return false
 
+    // The burst only fires once the user has said something themselves: switching the plugin on
+    // (or starting opencode) next to an already idle session must not speak over a conversation
+    // that was already finished. The prompt hook arms the session.
+    if (!state.armed) {
+      if (config.log) {
+        await writeLog("debug", "waiting for the user's next message before the first continuation", {
+          sessionID,
+          trigger,
+        })
+      }
+      return false
+    }
+
     if (config.skip_subagents && (await isSubagent(sessionID))) {
       if (config.log) await writeLog("debug", "skipped: subagent session", { sessionID, trigger })
       return false
@@ -249,7 +268,28 @@ export const setup = async (ctx) => {
     }
   }
 
-  async function handleIdle(sessionID) {
+  /**
+   * Detects the start of a new burst — the plugin was switched back on, either because `enabled`
+   * flipped (caught on the next idle) or because `reset_nonce` moved (caught even when no
+   * execution completed while it was disabled). Forgets the previous burst's backoff and the
+   * already-continued guard, and disarms the burst so it waits for the user's next message.
+   */
+  function startBurstIfNeeded(state, config, reset_nonce) {
+    const flippedOff = state.lastEnabled === false
+    state.lastEnabled = config.enabled
+    if (!config.enabled) return false
+    if (!flippedOff && reset_nonce === state.lastNonce) return false
+
+    state.lastNonce = reset_nonce
+    state.resetPending = true
+    state.lastConsecutive = 0
+    state.lastInjectedAt = 0
+    state.lastAssistantMessageID = undefined
+    state.armed = false
+    return true
+  }
+
+  async function handleIdle(sessionID, wasBusy = false) {
     const state = stateFor(sessionID)
     state.touchedAt = Date.now()
     clearTimer(state)
@@ -263,22 +303,14 @@ export const setup = async (ctx) => {
     }
 
     const { config, reset_nonce } = loadConfig(directory)
-    const wasEnabled = state.lastEnabled
-    state.lastEnabled = config.enabled
+    if (startBurstIfNeeded(state, config, reset_nonce) && wasBusy) {
+      // The plugin was switched on mid-turn: the execution that just finished was started by the
+      // user's own prompt, which is exactly the message a fresh burst waits for. Only switching
+      // on over an already idle session stays disarmed.
+      state.armed = true
+    }
 
     if (!config.enabled) return
-
-    // Switching the plugin back on starts a new burst. The nonce catches a re-enable even when
-    // no execution completed while it was disabled (so wasEnabled never became false); the
-    // wasEnabled check covers the case where it did. Either way, forget the previous burst's
-    // backoff and the already-continued guard so the first continuation fires at once.
-    if (wasEnabled === false || reset_nonce !== state.lastNonce) {
-      state.lastNonce = reset_nonce
-      state.resetPending = true
-      state.lastConsecutive = 0
-      state.lastInjectedAt = 0
-      state.lastAssistantMessageID = undefined
-    }
 
     // Backoff is based on how many continuations the previous burst already used.
     const cooldown = effectiveCooldown(config, state.lastConsecutive)
@@ -303,14 +335,23 @@ export const setup = async (ctx) => {
    * `session.prompt` endpoint), so it is recognised by its text (within a short window) and
    * skipped. Without that, every injection would immediately reset `lastConsecutive`, which
    * would stop the backoff from ever growing.
+   *
+   * Anything that is not our own injection also **arms** the session: a burst started by starting
+   * opencode or by switching the plugin on stays silent until the user has sent a message.
    */
   async function onPrompt(input) {
     try {
       const sessionID = input?.sessionID
       if (typeof sessionID !== "string" || !sessionID) return
 
-      const state = states.get(sessionID)
-      if (!state) return
+      const state = stateFor(sessionID)
+      state.touchedAt = Date.now()
+
+      // A re-enable is often noticed here before any idle event arrives (the user's message comes
+      // first). Applying the burst reset before arming keeps "enable it, then speak" working: the
+      // reset disarms the fresh burst and this real prompt arms it again.
+      const { config, reset_nonce } = loadConfig(directory)
+      startBurstIfNeeded(state, config, reset_nonce)
 
       const text = (typeof input?.prompt?.text === "string" ? input.prompt.text : messageEntry(input)?.text ?? "").trim()
 
@@ -323,13 +364,17 @@ export const setup = async (ctx) => {
       }
 
       clearTimer(state)
-      state.lastInjectedAt = Date.now()
+      const wasArmed = state.armed
+      state.armed = true
+      // A user message ends the previous burst and restarts the pacing clock — except the message
+      // that merely arms a fresh burst: after the user speaks, the session is free to continue as
+      // soon as it goes idle, rather than waiting out a cooldown inherited from nothing.
+      if (wasArmed) state.lastInjectedAt = Date.now()
       state.lastConsecutive = 0
       state.lastInjectedText = undefined
       state.lastInjectedTextUntil = 0
       state.aborted = false
       state.busy = true // an admitted prompt starts (or continues) an execution
-      state.touchedAt = Date.now()
     } catch {
       // A hook must never throw back into opencode.
     }
@@ -375,12 +420,15 @@ export const setup = async (ctx) => {
     if (typeof sessionID !== "string" || !sessionID) return
 
     const state = stateFor(sessionID)
+    // Remembered before clearing: an execution that was already running was started by the
+    // user's own prompt, which arms a burst enabled mid-turn (see handleIdle).
+    const wasBusy = state.busy
     state.busy = false
     state.touchedAt = Date.now()
 
     sweep()
     try {
-      await handleIdle(sessionID)
+      await handleIdle(sessionID, wasBusy)
     } catch {
       // An event handler must never throw back into opencode.
     }

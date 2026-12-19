@@ -2,8 +2,11 @@
 /**
  * Repro: run out of retries, then re-enable and restart, checking the counter resets.
  *
+ * A burst only fires after the user has sent a message of their own, so every phase here starts by
+ * sending a real prompt before it counts continuations.
+ *
  *   node scripts/test-reenable.mjs
- *   E2E_MODEL=openrouter/minimax/minimax-m3.1-flash node scripts/test-reenable.mjs
+ *   E2E_MODEL=local/qwen3.8-flash-next-iq3_s node scripts/test-reenable.mjs
  */
 import { spawn, spawnSync } from "node:child_process"
 import { mkdirSync, rmSync, writeFileSync, readFileSync, copyFileSync, existsSync } from "node:fs"
@@ -18,7 +21,8 @@ const profile = join(packageRoot, ".test-profile", "reenable")
 const configHome = join(profile, "config")
 const configDir = join(configHome, "opencode")
 const port = Number(process.env.E2E_PORT || 4099)
-const model = process.env.E2E_MODEL || "openrouter/minimax/minimax-m3.1-flash"
+// Defaults to the developer's self-hosted llama.cpp model: no login, genuinely free.
+const model = process.env.E2E_MODEL || "local/qwen3.8-flash-next-iq3_s"
 const base = `http://127.0.0.1:${port}`
 const configFile = join(configDir, "easycontinue.json")
 
@@ -35,22 +39,52 @@ function readJson(file) {
   return JSON.parse(readFileSync(file, "utf8"))
 }
 
+/**
+ * Copies the provider block for the chosen model out of the developer's real global config, so a
+ * self-hosted provider works in the isolated profile without committing secrets to the repo.
+ */
+function providerBlockFor(modelID) {
+  const [providerID] = modelID.split("/")
+  if (!providerID) return undefined
+  const realConfig = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "opencode", "opencode.json")
+  if (!existsSync(realConfig)) return undefined
+  try {
+    return JSON.parse(readFileSync(realConfig, "utf8"))?.provider?.[providerID]
+  } catch {
+    return undefined
+  }
+}
+
 function stop(child) {
   if (!child) return
+  if (process.platform === "win32") {
+    // Kill the spawned tree first: killing the cmd shim alone orphans the real opencode.exe.
+    // Never `taskkill /IM opencode.exe /F` - that kills every opencode on the machine.
+    spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" })
+  }
   try {
     child.kill()
   } catch {}
-  if (process.platform === "win32") {
-    spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" })
-    spawnSync("taskkill", ["/IM", "opencode.exe", "/F"], { stdio: "ignore" })
-  }
+}
+
+// opencode 2.x `serve` protects its API with a password printed on startup ("server password
+// <token>"); every request authenticates as HTTP Basic `opencode:<token>`. There is no
+// /api/health route, so /api/info doubles as the readiness probe.
+let serverPassword = null
+function authHeaders(extra = {}) {
+  if (!serverPassword) return extra
+  return { ...extra, authorization: `Basic ${Buffer.from(`opencode:${serverPassword}`).toString("base64")}` }
+}
+function harvestPassword(chunk) {
+  const match = /server password (\S+)/.exec(chunk)
+  if (match) serverPassword = match[1]
 }
 
 async function waitForServer(timeoutMs = 180000) {
   const end = Date.now() + timeoutMs
   while (Date.now() < end) {
     try {
-      const response = await fetch(`${base}/api/health`)
+      const response = await fetch(`${base}/api/info`, { headers: authHeaders() })
       if (response.ok) return true
     } catch {}
     await new Promise((resolve) => setTimeout(resolve, 500))
@@ -60,7 +94,7 @@ async function waitForServer(timeoutMs = 180000) {
 
 /** 2.x `/session/{id}/context` returns the active transcript (after the last compaction). */
 async function getMessages(sessionID) {
-  const response = await fetch(`${base}/api/session/${sessionID}/context`)
+  const response = await fetch(`${base}/api/session/${sessionID}/context`, { headers: authHeaders() })
   const json = await response.json()
   return Array.isArray(json) ? json : (json?.data ?? [])
 }
@@ -85,12 +119,13 @@ async function waitForContinues(sessionID, wanted, target, timeoutMs) {
   return messages
 }
 
-// The session inherits the profile's default model, so prompts only carry text.
+// The session inherits the profile's default model, so prompts only carry text. The 2.x REST body
+// is FLAT: required ["text"], additionalProperties false.
 async function sendPrompt(sessionID, text) {
   const response = await fetch(`${base}/api/session/${sessionID}/prompt`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ prompt: { text } }),
+    headers: authHeaders({ "content-type": "application/json" }),
+    body: JSON.stringify({ text }),
   })
   if (!response.ok) {
     throw new Error(`prompt failed: ${response.status} ${await response.text()}`)
@@ -98,7 +133,7 @@ async function sendPrompt(sessionID, text) {
 }
 
 async function startServer() {
-  const child = spawn("opencode", ["serve", "--port", String(port), "--print-logs", "--log-level", "INFO"], {
+  const child = spawn("opencode", ["serve", "--port", String(port), "--print-logs", "--log-level", "info"], {
     cwd: packageRoot,
     env: {
       ...process.env,
@@ -111,8 +146,14 @@ async function startServer() {
     shell: process.platform === "win32",
   })
   let output = ""
-  child.stdout.on("data", (chunk) => (output += chunk))
-  child.stderr.on("data", (chunk) => (output += chunk))
+  child.stdout.on("data", (chunk) => {
+    output += chunk
+    harvestPassword(chunk)
+  })
+  child.stderr.on("data", (chunk) => {
+    output += chunk
+    harvestPassword(chunk)
+  })
   if (!(await waitForServer())) {
     stop(child)
     throw new Error(`server did not start\n${output}`)
@@ -123,7 +164,7 @@ async function startServer() {
 async function newSession() {
   const response = await fetch(`${base}/api/session`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: authHeaders({ "content-type": "application/json" }),
     body: "{}",
   })
   const json = await response.json()
@@ -137,9 +178,11 @@ async function main() {
   rmSync(profile, { recursive: true, force: true })
   mkdirSync(configDir, { recursive: true })
 
+  const provider = providerBlockFor(model)
   writeJson(join(configDir, "opencode.json"), {
     $schema: "https://opencode.ai/config.json",
     model,
+    ...(provider ? { provider: { [model.split("/")[0]]: provider } } : {}),
     plugin: ["opencode-auto-continue"],
   })
   writeJson(configFile, {
