@@ -388,8 +388,18 @@ second plugin registering the same IDs, and make sure you are on a build that re
 layer in global mode. You can confirm reachability from any other TUI plugin with
 `api.keymap.commands()`.
 
-**The status indicator is missing.** It renders inside the status row of the prompt footer; an
-extremely narrow terminal can squeeze it out. The command still works without the indicator.
+**The status indicator is missing.** It renders in the prompt footer's status row, sharing that
+flex row with opencode's own content. The indicator truncates rather than displacing anything,
+but on an extremely narrow terminal the fixed part (about 24 columns) can push it off. The
+command still works without the indicator.
+
+**The context/cost readout in the bottom right disappeared.** That readout is opencode's own
+built-in `opencode.prompt.footer` plugin (`101.3k (39%) · 99.9% cache · ctrl+p commands`), not
+part of EasyContinue, and it never appears in the sidebar below about 120 columns. Slots render
+as bare fragments, so every contribution to `prompt.footer` / `prompt.footer.status` is a sibling
+in one flex row — a plugin box with `width: 100%` and `flexShrink: 0` evicts the built-in readout,
+because that readout is itself non-shrinking when visible. If your fork of this plugin (or another
+footer plugin) does that, make the box shrinkable with a truncating tail and the readout returns.
 
 **It continues too often.** Lower `max_consecutive`, raise `cooldown_ms`, or set
 `backoff_multiplier` to `2`.
