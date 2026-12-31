@@ -6,9 +6,10 @@ agent session goes idle, so long multi-step tasks keep moving without you retypi
 **Requires opencode 2.x** (the plugin uses the 2.x `{ id, setup }` plugin contract; opencode 1.x
 builds are not supported).
 
-It is a rewrite of [`hjzccc/opencode-auto-continue`](https://github.com/hjzccc/opencode-auto-continue)
-with a slash command, a live status line, transcript-derived counters, optional exponential
-backoff, subagent skipping, and an abort guard.
+It was inspired directly by [`hjzccc/opencode-auto-continue`](https://github.com/hjzccc/opencode-auto-continue),
+and keeps the core idea of prompting an idle agent to keep going. EasyContinue adds unique features
+on top: a slash command, a live status line, transcript-derived counters, optional exponential
+backoff, subagent skipping, an agent allow-list, and an abort guard.
 
 ## Features
 
@@ -358,20 +359,25 @@ system prompt or version change, not from this plugin.
 ## Development
 
 ```bash
-npm test          # helpers, config precedence, the decision engine, the server hooks, module shapes
-npm run test:tui  # drives the real TUI plugin against stubbed renderer modules
-npm run test:e2e  # installs into a throwaway profile and continues a real opencode session
+npm test              # helpers, config precedence, the decision engine, the server hooks, module shapes
+npm run test:tui      # drives the real TUI plugin against stubbed renderer modules
+npm run test:e2e      # installs into a throwaway profile and continues a real opencode session
+npm run test:reenable # checks that re-enabling and restarting reset the continuation counter
 ```
 
 `npm run test:tui` transpiles `src/tui.tsx` with esbuild (fetched via `npx`, so it needs network
 access the first time) and executes it against stand-ins for `solid-js` and
 `@opentui/solid/jsx-runtime`.
 
-`npm run test:e2e` needs `opencode` on `PATH` and network access to a free model. It builds an
-isolated profile under `.test-profile/e2e`, runs the real installer, starts `opencode serve`, sends
-one prompt, and verifies that the server half injects exactly two continuations (the configured
-`max_consecutive`) and then stops. The default model is `opencode/deepseek-v4.1-flash-free`;
-override it with `E2E_MODEL`, `E2E_PORT`, or `E2E_PROFILE`.
+`npm run test:e2e` and `npm run test:reenable` need `opencode` on `PATH` and network access to a
+free model. Each builds an isolated profile under `.test-profile` (gitignored and removed on exit),
+runs the real installer, and starts `opencode serve`. `test:e2e` sends one prompt and verifies that
+the server half injects exactly two continuations (the configured `max_consecutive`) and then stops.
+`test:reenable` runs out of continuations, then verifies that disabling/re-enabling and restarting
+the server each start a fresh burst. The default model is `opencode/deepseek-v4.1-flash-free`;
+override it with `E2E_MODEL` (and `E2E_PORT`, or `E2E_PROFILE` for `test:e2e`). Self-hosted
+providers can be tested by copying their provider block from your real opencode config at runtime —
+nothing secret is stored in the repo.
 
 The unit suite covers the abort guard, the `max_consecutive` cap, the v1/v2 event shapes, the
 installer's BOM handling, and the TUI command/indicator registration.
@@ -439,3 +445,7 @@ preserves the BOM on write. Re-run `npm run install:local`.
 
 **Two plugins are fighting.** If you installed with `--keep-legacy`, both plugins are still active.
 Re-run `npm run install:local` without the flag to remove the old one.
+
+## License
+
+[MIT](LICENSE)

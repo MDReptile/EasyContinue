@@ -7,7 +7,7 @@
  * src/tui.tsx is JSX, so plain node cannot import it. This script builds a throwaway
  * workspace, transpiles the real plugin with esbuild (fetched via npx), stubs
  * `solid-js` and `@opentui/solid/jsx-runtime`, and then drives the genuine plugin code:
- * slot registration, slash command registration, toggling and kick-on-enable.
+ * slot registration, slash command registration, toggling, and the status indicator.
  *
  * Needs network access the first time so npx can fetch esbuild.
  */
@@ -397,14 +397,14 @@ console.log("\ntui: enabling does not speak for the user")
   await dispose()
 }
 
-console.log("\ntui: kick is skipped when it should not fire")
+console.log("\ntui: enabling never injects (busy session / home screen)")
 {
   setConfig({ enabled: false })
   const busy = makeApi({ messages: turn, statuses: { ses_1: "running" } })
   const disposeBusy = await plugin.setup(busy.api)
   toggleCommand(busy.captured).run()
   await settle()
-  equal("no kick while the session is busy", busy.captured.prompts.length, 0)
+  equal("no injection while the session is busy", busy.captured.prompts.length, 0)
   equal("but the toggle still persisted", readEnabled(), true)
   await disposeBusy()
 
@@ -413,7 +413,7 @@ console.log("\ntui: kick is skipped when it should not fire")
   const disposeHome = await plugin.setup(home.api)
   toggleCommand(home.captured).run()
   await settle()
-  equal("no kick from the home screen", home.captured.prompts.length, 0)
+  equal("no injection from the home screen", home.captured.prompts.length, 0)
   await disposeHome()
 }
 

@@ -2,8 +2,8 @@
 /**
  * EasyContinue - TUI entrypoint (opencode 2.x plugin API).
  *
- * Adds the two things the original auto-continue plugin lacks:
- *   1. an `/easycontinue` slash command (aliases `/ec`, `/auto-continue`) to toggle it
+ * Adds the three things the original auto-continue plugin lacks:
+ *   1. an `/easycontinue` slash command (aliases `/ec`, `/auto-continue`, `/autocontinue`, `/ac`) to toggle it
  *   2. an `/editeasycontinueconfig` command that opens the config file in your OS editor
  *   3. a persistent status indicator appended to the `prompt.footer.status` slot
  *

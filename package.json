@@ -2,6 +2,18 @@
   "name": "opencode-easy-continue",
   "version": "0.3.0",
   "description": "EasyContinue for opencode 2.x: keeps long tasks moving, with an /easycontinue slash command and a live status indicator.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MDReptile/EasyContinue.git"
+  },
+  "homepage": "https://github.com/MDReptile/EasyContinue#readme",
+  "bugs": {
+    "url": "https://github.com/MDReptile/EasyContinue/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
   "type": "module",
   "main": "./src/server.js",
   "exports": {
@@ -11,7 +23,10 @@
   },
   "files": [
     "src",
-    "README.md"
+    "scripts",
+    "tsconfig.json",
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
     "test": "node test/validate.mjs",

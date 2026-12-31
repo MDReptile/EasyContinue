@@ -4,11 +4,10 @@
  *
  *   node scripts/test-e2e.mjs
  *
- * Creates an isolated profile under `.test-profile/e2e`, seeds it with a test model
- * (defaults to the developer's self-hosted llama.cpp model; provider block is copied
- * from the real global config at runtime), runs the real installer, starts
- * `opencode serve`, sends a prompt, and asserts that the plugin injected at least
- * one continuation. Authentication uses the password `serve` prints on startup.
+ * Creates an isolated profile under `.test-profile/e2e` (removed on exit), copies the provider
+ * block for the chosen model from your real global config if present, runs the real installer,
+ * starts `opencode serve`, sends a prompt, and asserts that the plugin injected exactly
+ * max_consecutive continuations. Authentication uses the password `serve` prints on startup.
  *
  * Requires `opencode` on PATH and access to the model. Override the defaults with
  * E2E_MODEL, E2E_PORT or E2E_PROFILE.
@@ -26,10 +25,13 @@ const profile = process.env.E2E_PROFILE || join(packageRoot, ".test-profile", "e
 const configHome = join(profile, "config")
 const configDir = join(configHome, "opencode")
 const port = Number(process.env.E2E_PORT || 4098)
-// Default to the developer's self-hosted llama.cpp model (no login needed, genuinely free).
-// Point E2E_MODEL at any other model to override.
-const model = process.env.E2E_MODEL || "local/qwen3.8-flash-next-iq3_s"
+// Default to opencode's free model (no login needed). Point E2E_MODEL at any other model
+// (including a self-hosted/local one) to override.
+const model = process.env.E2E_MODEL || "opencode/deepseek-v4.1-flash-free"
 const base = `http://127.0.0.1:${port}`
+
+// The profile can contain a copied provider block (including credentials), so always remove it.
+process.on("exit", () => rmSync(profile, { recursive: true, force: true }))
 
 function log(message) {
   console.log(`[e2e] ${message}`)

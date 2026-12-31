@@ -6,7 +6,7 @@
  * sending a real prompt before it counts continuations.
  *
  *   node scripts/test-reenable.mjs
- *   E2E_MODEL=local/qwen3.8-flash-next-iq3_s node scripts/test-reenable.mjs
+ *   E2E_MODEL=openrouter/minimax/minimax-m3.1-flash node scripts/test-reenable.mjs
  */
 import { spawn, spawnSync } from "node:child_process"
 import { mkdirSync, rmSync, writeFileSync, readFileSync, copyFileSync, existsSync } from "node:fs"
@@ -21,10 +21,14 @@ const profile = join(packageRoot, ".test-profile", "reenable")
 const configHome = join(profile, "config")
 const configDir = join(configHome, "opencode")
 const port = Number(process.env.E2E_PORT || 4099)
-// Defaults to the developer's self-hosted llama.cpp model: no login, genuinely free.
-const model = process.env.E2E_MODEL || "local/qwen3.8-flash-next-iq3_s"
+// Defaults to opencode's free model: no login, genuinely free. Override with E2E_MODEL.
+const model = process.env.E2E_MODEL || "opencode/deepseek-v4.1-flash-free"
 const base = `http://127.0.0.1:${port}`
 const configFile = join(configDir, "easycontinue.json")
+
+// The isolated profile may contain copied provider credentials (provider block + auth.json),
+// so always remove it on exit, whether the test passed or failed.
+process.on("exit", () => rmSync(profile, { recursive: true, force: true }))
 
 function log(message) {
   console.log(`[repro] ${message}`)

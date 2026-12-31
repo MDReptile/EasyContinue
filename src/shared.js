@@ -2,7 +2,7 @@
  * EasyContinue - shared configuration + decision logic.
  *
  * Imported by both entrypoints:
- *   - src/server.js  (server runtime: watches session.idle and injects the continuation)
+ *   - src/server.js  (server runtime: watches session.execution.* and injects the continuation)
  *   - src/tui.tsx    (TUI runtime: /easycontinue slash command + bottom status indicator)
  *
  * The two runtimes live in different processes, so all shared state goes through the
